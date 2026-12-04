@@ -42,7 +42,8 @@ public final class NullablePairPlan {
         return new Result(Map.copyOf(pairs),List.copyOf(extra),slot);
     }
     private static boolean nullablePrimitive(Type t){
-        return t==Type.NINT||t==Type.NLONG||t==Type.NFLOAT||t==Type.NDOUBLE||t==Type.NBOOL;
+        return t==Type.NBYTE||t==Type.NSHORT||t==Type.NCHAR||
+               t==Type.NINT||t==Type.NLONG||t==Type.NFLOAT||t==Type.NDOUBLE||t==Type.NBOOL;
     }
     private static boolean assignable(Type nullable,Ast.Expr value){
         return value!=null && (value.type==Type.NULL || value.type==nullable.base());
@@ -64,6 +65,13 @@ public final class NullablePairPlan {
         else if(s instanceof Ast.If i){if(stage==1)expression(i.condition(),false);
             statements(i.thenBlock().statements(),stage);
             if(i.elseBlock()!=null)statements(i.elseBlock().statements(),stage);}
+        else if(s instanceof Ast.WhenStmt w){
+            if(stage==1)expression(w.subject,false);
+            for(Ast.WhenCase c:w.cases){
+                if(stage==1)for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)expression(pat.value,false);
+                if(c.blockBody!=null)statements(c.blockBody.statements(),stage);
+            }
+        }
         else if(s instanceof Ast.While w){if(stage==1)expression(w.condition(),false);statements(w.body().statements(),stage);}
         else if(s instanceof Ast.ForRange f){if(stage==1){expression(f.first,false);expression(f.last,false);}
             statements(f.body.statements(),stage);}
@@ -83,6 +91,7 @@ public final class NullablePairPlan {
             else if(s instanceof Ast.MemberAssign a){expression(a.member,false);expression(a.value,false);}
             else if(s instanceof Ast.IndexAssign a){expression(a.receiver,false);expression(a.index,false);expression(a.value,false);}
             else if(s instanceof Ast.SuperCall c){for(Ast.Argument a:c.arguments())expression(a.value(),false);}
+            else if(s instanceof Ast.ThisCall c){for(Ast.Argument a:c.arguments())expression(a.value(),false);}
         }
         // Parser scope: nested classes/functions own their own local variables.
     }
@@ -120,6 +129,8 @@ public final class NullablePairPlan {
             }else{expression(b.left,false);expression(b.right,false);}
         }
         else if(e instanceof Ast.Unary u)expression(u.value,false);
+        else if(e instanceof Ast.TypeTest t)expression(t.value,false);
+        else if(e instanceof Ast.TypeCast c)expression(c.value,false);
         else if(e instanceof Ast.Interpolated i){for(Ast.Expr item:i.parts)expression(item,false);}
         else if(e instanceof Ast.Member m)expression(m.object,false);
         else if(e instanceof Ast.MethodCall m){expression(m.object,false);
@@ -127,6 +138,22 @@ public final class NullablePairPlan {
         else if(e instanceof Ast.Call c){if(c.callee!=null)excluded.add(c.callee);
             for(Ast.Argument a:c.arguments)expression(a.value(),false);}
         else if(e instanceof Ast.NewObject n){for(Ast.Argument a:n.arguments)expression(a.value(),false);}
+        else if(e instanceof Ast.AnonymousClass anon){
+            for(Ast.Argument a:anon.superArguments)expression(a.value(),false);
+            excluded.addAll(anon.captures);
+        }
+        else if(e instanceof Ast.MethodRef ref){
+            if(ref.boundReceiverExpr!=null)expression(ref.boundReceiverExpr,false);
+            if(ref.desugared!=null)excluded.addAll(ref.desugared.captures);
+        }
+        else if(e instanceof Ast.WhenExpr when){
+            expression(when.subject,false);
+            for(Ast.WhenCase c:when.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)expression(pat.value,false);
+                if(c.blockBody!=null){statements(c.blockBody.statements(),0);statements(c.blockBody.statements(),1);}
+                expression(c.exprBody,false);
+            }
+        }
         else if(e instanceof Ast.ListLiteral l){for(Ast.Expr item:l.items)expression(item,false);}
         else if(e instanceof Ast.Lambda lambda)excluded.addAll(lambda.captures);
     }

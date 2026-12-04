@@ -16,7 +16,94 @@ import java.util.Set;
 
 public record ProjectConfig(Path root, String name, String version, String kind,
                             String target, int jvmTarget, String entry, List<Path> dependencies,
-                            String sourceLanguage, String diagnosticsLanguage, String languagePack, String languageSha256) {
+                            String sourceLanguage, String diagnosticsLanguage, String languagePack, String languageSha256,
+                            String modulePath, String addModules, List<String> jvmArgs,
+                            String executionProfile, List<String> features) {
+    public enum ExecutionProfile {
+        AUTO("auto"),
+        JVM("jvm"),
+        BALANCED("balanced"),
+        PERFORMANCE("performance");
+
+        private final String id;
+        ExecutionProfile(String id) { this.id = id; }
+        public String id() { return id; }
+
+        public static ExecutionProfile parse(String raw) {
+            if (raw == null || raw.isBlank()) return AUTO;
+            for (ExecutionProfile p : values()) {
+                if (p.id.equals(raw)) return p;
+            }
+            throw new IllegalArgumentException("ИРК-КОНФ-0001: Неизвестный профиль исполнения: " + raw + " (допустимо: auto, jvm, balanced, performance)");
+        }
+    }
+
+    public enum FeatureFlag {
+        STRICT_METADATA("strict-metadata", true),
+        MIR_SCALAR_NULLABLE("mir-scalar-nullable", true),
+        SWITCH_OPT("switch-opt", true),
+        CONDY_CONSTANTS("condy-constants", true),
+        DEBUG_SCOPES("debug-scopes", true),
+        PREVIEW_FFM("preview-ffm", false),
+        PREVIEW_SIMD("preview-simd", false),
+        PREVIEW_LLVM("preview-llvm", false),
+        PREVIEW_GPU("preview-gpu", false);
+
+        private final String id;
+        private final boolean supportedInBlock1;
+        FeatureFlag(String id, boolean supportedInBlock1) {
+            this.id = id;
+            this.supportedInBlock1 = supportedInBlock1;
+        }
+        public String id() { return id; }
+        public boolean supportedInBlock1() { return supportedInBlock1; }
+
+        public static FeatureFlag parse(String raw) {
+            for (FeatureFlag f : values()) {
+                if (f.id.equals(raw)) return f;
+            }
+            throw new IllegalArgumentException("ИРК-КОНФ-0002: Неизвестный флаг расширенных возможностей: " + raw);
+        }
+    }
+
+    public static void validateProfileAndFeatures(String profileRaw, List<String> featuresRaw) {
+        ExecutionProfile profile = ExecutionProfile.parse(profileRaw);
+        if (featuresRaw == null || featuresRaw.isEmpty()) return;
+        java.util.Set<FeatureFlag> seen = new java.util.LinkedHashSet<>();
+        for (String raw : featuresRaw) {
+            FeatureFlag flag = FeatureFlag.parse(featureKey(raw));
+            if (!seen.add(flag)) {
+                throw new IllegalArgumentException("ИРК-КОНФ-0002: Повторный флаг возможностей: " + raw);
+            }
+            if (profile == ExecutionProfile.JVM && (flag == FeatureFlag.PREVIEW_LLVM || flag == FeatureFlag.PREVIEW_GPU)) {
+                throw new IllegalArgumentException("ИРК-КОНФ-0003: Флаг " + raw + " несовместим с профилем jvm");
+            }
+            if (!flag.supportedInBlock1()) {
+                throw new IllegalArgumentException("ИРК-КОНФ-0004: Флаг " + raw + " относится к последующим блокам Иркут 2.0 и недоступен в Блоке 1");
+            }
+        }
+    }
+
+    public static String featureKey(String raw) { return raw.startsWith("no-") ? raw.substring(3) : raw; }
+    public static boolean featureEnabled(String profile, List<String> features, String id) {
+        if (features.contains("no-" + id)) return false;
+        if (features.contains(id)) return true;
+        return !id.equals("strict-metadata") && !(id.equals("debug-scopes") && profile.equals("performance"));
+    }
+
+    public ProjectConfig(Path root, String name, String version, String kind,
+                         String target, int jvmTarget, String entry, List<Path> dependencies,
+                         String sourceLanguage, String diagnosticsLanguage, String languagePack, String languageSha256) {
+        this(root, name, version, kind, target, jvmTarget, entry, dependencies,
+                sourceLanguage, diagnosticsLanguage, languagePack, languageSha256, null, null, List.of(), "auto", List.of());
+    }
+    public ProjectConfig(Path root, String name, String version, String kind,
+                         String target, int jvmTarget, String entry, List<Path> dependencies,
+                         String sourceLanguage, String diagnosticsLanguage, String languagePack, String languageSha256,
+                         String modulePath, String addModules, List<String> jvmArgs) {
+        this(root, name, version, kind, target, jvmTarget, entry, dependencies,
+                sourceLanguage, diagnosticsLanguage, languagePack, languageSha256, modulePath, addModules, jvmArgs, "auto", List.of());
+    }
     public static ProjectConfig load(Path directory) throws IOException {return load(directory,null,null);}
     public static ProjectConfig load(Path directory,String selectedEntry) throws IOException {return load(directory,selectedEntry,null);}
     public static ProjectConfig load(Path directory,String selectedEntry,String selectedTarget) throws IOException {
@@ -47,7 +134,7 @@ public record ProjectConfig(Path root, String name, String version, String kind,
         try {jvmTarget=Integer.parseInt(jvm);} catch(NumberFormatException ex) {
             throw new IllegalArgumentException("build.jvm_target должен быть числом: "+jvm);
         }
-        if(jvmTarget!=21)throw new IllegalArgumentException("Поддерживается только build.jvm_target = 21");
+        if(jvmTarget!=27)throw new IllegalArgumentException("Иркут 2.0 поддерживает build.jvm_target = 27");
         String entry=values.get("build.entry");
         if(kind.equals("library") && (entry!=null || selectedEntry!=null))
             throw new IllegalArgumentException("Для library запрещён build.entry и --entry");
@@ -65,9 +152,23 @@ public record ProjectConfig(Path root, String name, String version, String kind,
         }
         if(kind.equals("application") && sourceCount>1 && entry==null && selectedEntry==null)
             throw new IllegalArgumentException("В многoфайловом приложении требуется build.entry или флаг --entry");
+        String modulePath=values.get("build.module_path");
+        String addModules=values.get("build.add_modules");
+        List<String> jvmArgs=parseTokens(values.get("build.jvm_args"));
+        String profile=values.getOrDefault("build.profile","auto");
+        List<String> features=parseTokens(values.get("build.features"));
+        validateProfileAndFeatures(profile,features);
         return new ProjectConfig(root,name,version,kind,target,jvmTarget,entry,readLock(root),
                 values.getOrDefault("project.language","ru"),values.getOrDefault("diagnostics.language","ru"),
-                values.get("project.language_pack"),values.get("project.language_sha256"));
+                values.get("project.language_pack"),values.get("project.language_sha256"),
+                modulePath,addModules,jvmArgs,profile,features);
+    }
+
+    private static List<String> parseTokens(String raw) {
+        if(raw==null || raw.isBlank())return List.of();
+        List<String> out=new ArrayList<>();
+        for(String token:raw.trim().split("\\s+")) if(!token.isBlank()) out.add(token);
+        return List.copyOf(out);
     }
 
     private static String required(Map<String,String> values,String name) {
@@ -79,7 +180,8 @@ public record ProjectConfig(Path root, String name, String version, String kind,
     private static Map<String,String> readManifest(Path file) throws IOException {
         Map<String,String> values=new LinkedHashMap<>();
         Set<String> supported=Set.of("project.name","project.version","project.kind", "build.target","build.jvm_target","build.entry",
-                "project.language","project.language_pack","project.language_sha256","diagnostics.language","build.gradle_integration");
+                "project.language","project.language_pack","project.language_sha256","diagnostics.language","build.gradle_integration",
+                "build.module_path","build.add_modules","build.jvm_args","build.profile","build.features");
         String section="";
         Set<String> sections=new java.util.HashSet<>();
         List<String> lines=Files.readAllLines(file,StandardCharsets.UTF_8);
@@ -101,9 +203,23 @@ public record ProjectConfig(Path root, String name, String version, String kind,
             if(values.containsKey(name))throw new IllegalArgumentException("irk.toml, строка "+(i+1)+": повторное поле "+name);
             String raw=line.substring(pos+1).trim();
             if(name.equals("build.jvm_target") && raw.matches("[0-9]+")) values.put(name,raw);
+            else if((name.equals("build.jvm_args") || name.equals("build.features")) && raw.startsWith("[") && raw.endsWith("]"))
+                values.put(name,stringArray(raw,"irk.toml, строка "+(i+1)));
             else values.put(name,quoted(raw,"irk.toml, строка "+(i+1)));
         }
         return values;
+    }
+
+    private static String stringArray(String raw,String location) {
+        String inner=raw.substring(1,raw.length()-1).trim();
+        if(inner.isEmpty())return "";
+        List<String> items=new ArrayList<>();
+        for(String part:inner.split(",")) {
+            String trimmed=part.trim();
+            if(trimmed.isEmpty())continue;
+            items.add(quoted(trimmed,location));
+        }
+        return String.join(" ",items);
     }
 
     private static String uncomment(String source) {

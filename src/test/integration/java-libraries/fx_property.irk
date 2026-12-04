@@ -1,0 +1,7 @@
+подключить javafx.beans.property.SimpleIntegerProperty
+пусть a = новый SimpleIntegerProperty(10)
+пусть b = новый SimpleIntegerProperty(5)
+пусть сумма = a.add(b)
+вывести(сумма?.intValue())
+a.set(20)
+вывести(сумма?.intValue())

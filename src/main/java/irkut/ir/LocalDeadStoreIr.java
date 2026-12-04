@@ -89,11 +89,15 @@ public final class LocalDeadStoreIr {
                     if(u.lowered!=null)removeOverwritten(u.lowered.statements(),dead);
                     else removeOverwritten(u.body.statements(),dead);
                 }
+                else if(stmt instanceof Ast.WhenStmt w){
+                    for(Ast.WhenCase c:w.cases)if(c.blockBody!=null)removeOverwritten(c.blockBody.statements(),dead);
+                }
             }
         }
     }
     private static boolean primitive(Type t){
-        return t==Type.INT||t==Type.LONG||t==Type.FLOAT||t==Type.DOUBLE||t==Type.BOOL;
+        return t==Type.BYTE||t==Type.SHORT||t==Type.CHAR||
+               t==Type.INT||t==Type.LONG||t==Type.FLOAT||t==Type.DOUBLE||t==Type.BOOL;
     }
     private static boolean total(Ast.Expr e) {
         return EffectIr.total(e);
@@ -130,6 +134,14 @@ public final class LocalDeadStoreIr {
         else if(s instanceof Ast.Using u){for(Ast.Resource r:u.resources)expression(r.initialValue());
             if(u.lowered!=null)statements(u.lowered.statements());else statements(u.body.statements());}
         else if(s instanceof Ast.SuperCall call){for(Ast.Argument a:call.arguments())expression(a.value());}
+        else if(s instanceof Ast.ThisCall call){for(Ast.Argument a:call.arguments())expression(a.value());}
+        else if(s instanceof Ast.WhenStmt w){
+            expression(w.subject);
+            for(Ast.WhenCase c:w.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)expression(pat.value);
+                if(c.blockBody!=null)statements(c.blockBody.statements());
+            }
+        }
         // Functions and classes are separately analyzed execution scopes.
         else if(s instanceof Ast.Function || s instanceof Ast.Klass) { /* no local reads */ }
         else if(!(s instanceof Ast.Break) && !(s instanceof Ast.Continue))unknown=true;
@@ -138,6 +150,8 @@ public final class LocalDeadStoreIr {
         if(e==null)return;
         if(e instanceof Ast.Name n){if(n.symbol!=null)reads.add(n.symbol);}
         else if(e instanceof Ast.Unary u)expression(u.value);
+        else if(e instanceof Ast.TypeTest t)expression(t.value);
+        else if(e instanceof Ast.TypeCast c)expression(c.value);
         else if(e instanceof Ast.Binary b){expression(b.left);expression(b.right);}
         else if(e instanceof Ast.Interpolated i){for(Ast.Expr part:i.parts)expression(part);}
         else if(e instanceof Ast.Member m)expression(m.object);
@@ -151,6 +165,22 @@ public final class LocalDeadStoreIr {
             // control-flow boundaries and from other threads.
             reads.addAll(l.captures);
         }
-        else if(!(e instanceof Ast.Literal))unknown=true;
+        else if(e instanceof Ast.AnonymousClass anon){
+            for(Ast.Argument a:anon.superArguments)expression(a.value());
+            reads.addAll(anon.captures);
+        }
+        else if(e instanceof Ast.MethodRef ref){
+            if(ref.boundReceiverExpr!=null)expression(ref.boundReceiverExpr);
+            if(ref.desugared!=null)reads.addAll(ref.desugared.captures);
+        }
+        else if(e instanceof Ast.WhenExpr w){
+            expression(w.subject);
+            for(Ast.WhenCase c:w.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)expression(pat.value);
+                if(c.blockBody!=null)statements(c.blockBody.statements());
+                if(c.exprBody!=null)expression(c.exprBody);
+            }
+        }
+        else if(!(e instanceof Ast.Literal) && !(e instanceof Ast.ClassLiteral))unknown=true;
     }
 }

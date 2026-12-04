@@ -38,9 +38,17 @@ public final class TypedExpressionIr {
             if(type==null) return new Node(null,"literal",Effect.PURE,false,null,List.of());
             Object v=lit.value;
             if(v instanceof BigInteger b) {
-                try { if(type==Type.INT) v=Integer.valueOf(b.intValueExact());
-                      else v=Long.valueOf(b.longValueExact()); }
-                catch(ArithmeticException ex) { return new Node(type,"literal",Effect.PURE,false,null,List.of()); }
+                try {
+                    if(type==Type.BYTE) v=Byte.valueOf(b.byteValueExact());
+                    else if(type==Type.SHORT) v=Short.valueOf(b.shortValueExact());
+                    else if(type==Type.CHAR) v=Character.valueOf((char)b.intValueExact());
+                    else if(type==Type.INT) v=Integer.valueOf(b.intValueExact());
+                    else v=Long.valueOf(b.longValueExact());
+                } catch(ArithmeticException ex) { return new Node(type,"literal",Effect.PURE,false,null,List.of()); }
+            } else if(v instanceof Double d && type==Type.FLOAT) {
+                v=Float.valueOf(d.floatValue());
+            } else if(v instanceof Float f && type==Type.DOUBLE) {
+                v=Double.valueOf(f.doubleValue());
             }
             return new Node(type,"literal",Effect.PURE,true,v,List.of());
         }
@@ -70,15 +78,30 @@ public final class TypedExpressionIr {
         return new Node(type,e.getClass().getSimpleName(),Effect.MAY_HAVE_EFFECTS,false,null,List.of());
     }
     private static final Object NO_VALUE=new Object();
+    private static boolean isNumericValue(Object x) {return x instanceof Number || x instanceof Character;}
+    private static int asInt(Object x) {return x instanceof Character c ? (int)c : ((Number)x).intValue();}
+    private static long asLong(Object x) {return x instanceof Character c ? (long)c : ((Number)x).longValue();}
+    private static float asFloat(Object x) {return x instanceof Character c ? (float)c : ((Number)x).floatValue();}
+    private static double asDouble(Object x) {return x instanceof Character c ? (double)c : ((Number)x).doubleValue();}
     private static Object unary(String op,Object x,Type type) {
         if(x==null)return NO_VALUE;
         if(op.equals("не")||op.equals("!"))return !(Boolean)x;
-        if(op.equals("+"))return x;
+        if(op.equals("+")) {
+            if(type==Type.BYTE)return (byte)asInt(x);
+            if(type==Type.SHORT)return (short)asInt(x);
+            return type==Type.INT ? Integer.valueOf(asInt(x)) : x;
+        }
         if(op.equals("-")) {
-            if(type==Type.INT)return -(Integer)x;
-            if(type==Type.LONG)return -(Long)x;
-            if(type==Type.FLOAT)return -((Number)x).floatValue();
-            if(type==Type.DOUBLE)return -(Double)x;
+            if(type==Type.BYTE)return (byte)(-asInt(x));
+            if(type==Type.SHORT)return (short)(-asInt(x));
+            if(type==Type.INT)return -asInt(x);
+            if(type==Type.LONG)return -asLong(x);
+            if(type==Type.FLOAT)return -asFloat(x);
+            if(type==Type.DOUBLE)return -asDouble(x);
+        }
+        if(op.equals("~")) {
+            if(type==Type.INT)return ~asInt(x);
+            if(type==Type.LONG)return ~asLong(x);
         }
         return NO_VALUE;
     }
@@ -88,28 +111,56 @@ public final class TypedExpressionIr {
             if(op.equals("??"))return a!=null ? a:b;
             if(op.equals("и")||op.equals("&&"))return (Boolean)a&&(Boolean)b;
             if(op.equals("или")||op.equals("||"))return (Boolean)a||(Boolean)b;
+            if(type==Type.BOOL && lt==Type.BOOL && rt==Type.BOOL) {
+                if(op.equals("|"))return (Boolean)a|(Boolean)b;
+                if(op.equals("&"))return (Boolean)a&(Boolean)b;
+                if(op.equals("^"))return (Boolean)a^(Boolean)b;
+            }
             if(op.equals("==")||op.equals("!=")) {
                 boolean eq;
-                if(a instanceof Number && b instanceof Number && lt.numeric()&&rt.numeric()) {
+                if(isNumericValue(a) && isNumericValue(b) && (lt.numeric()||lt==Type.CHAR) && (rt.numeric()||rt==Type.CHAR)) {
                     Type t=lt==rt?lt:irkut.semantic.SemanticAnalyzer.commonNumber(lt,rt);
-                    if(t==Type.INT)eq=((Number)a).intValue()==((Number)b).intValue();
-                    else if(t==Type.LONG)eq=((Number)a).longValue()==((Number)b).longValue();
-                    else if(t==Type.FLOAT)eq=((Number)a).floatValue()==((Number)b).floatValue();
-                    else if(t==Type.DOUBLE)eq=((Number)a).doubleValue()==((Number)b).doubleValue();
+                    if(t==Type.BYTE||t==Type.SHORT||t==Type.CHAR||t==Type.INT)eq=asInt(a)==asInt(b);
+                    else if(t==Type.LONG)eq=asLong(a)==asLong(b);
+                    else if(t==Type.FLOAT)eq=asFloat(a)==asFloat(b);
+                    else if(t==Type.DOUBLE)eq=asDouble(a)==asDouble(b);
                     else return NO_VALUE;
                 } else eq=Objects.equals(a,b);
                 return op.equals("==")?eq:!eq;
             }
             if(type==Type.STRING && op.equals("+"))return stringify(a)+stringify(b);
-            if(lt==null||rt==null||!lt.numeric()||!rt.numeric())return NO_VALUE;
+            if(lt==null||rt==null||!(lt.numeric()||lt==Type.CHAR)||!(rt.numeric()||rt==Type.CHAR))return NO_VALUE;
+            if(op.equals("<<")||op.equals(">>")||op.equals(">>>")) {
+                int shift=asInt(b);
+                if(type==Type.INT) {
+                    int x=asInt(a);
+                    return switch(op) {
+                        case "<<" -> x<<shift;
+                        case ">>" -> x>>shift;
+                        case ">>>" -> x>>>shift;
+                        default -> NO_VALUE;
+                    };
+                }
+                if(type==Type.LONG) {
+                    long x=asLong(a);
+                    return switch(op) {
+                        case "<<" -> x<<shift;
+                        case ">>" -> x>>shift;
+                        case ">>>" -> x>>>shift;
+                        default -> NO_VALUE;
+                    };
+                }
+                return NO_VALUE;
+            }
             Type common=irkut.semantic.SemanticAnalyzer.commonNumber(lt,rt);
             if(op.equals("/"))return type==Type.FLOAT
-                    ? ((Number)a).floatValue()/((Number)b).floatValue()
-                    : ((Number)a).doubleValue()/((Number)b).doubleValue();
+                    ? asFloat(a)/asFloat(b)
+                    : asDouble(a)/asDouble(b);
             if(common==Type.INT) {
-                int x=((Number)a).intValue(),y=((Number)b).intValue();
+                int x=asInt(a),y=asInt(b);
                 return switch(op) {
                     case "+" -> x+y;case "-" -> x-y;case "*" -> x*y;
+                    case "|" -> x|y;case "&" -> x&y;case "^" -> x^y;
                     case "//" -> y==0?NO_VALUE:Math.floorDiv(x,y);
                     case "%" -> y==0?NO_VALUE:Math.floorMod(x,y);
                     case "<" -> x<y;case "<=" -> x<=y;case ">" -> x>y;case ">=" -> x>=y;
@@ -117,9 +168,10 @@ public final class TypedExpressionIr {
                 };
             }
             if(common==Type.LONG) {
-                long x=((Number)a).longValue(),y=((Number)b).longValue();
+                long x=asLong(a),y=asLong(b);
                 return switch(op) {
                     case "+" -> x+y;case "-" -> x-y;case "*" -> x*y;
+                    case "|" -> x|y;case "&" -> x&y;case "^" -> x^y;
                     case "//" -> y==0?NO_VALUE:Math.floorDiv(x,y);
                     case "%" -> y==0?NO_VALUE:Math.floorMod(x,y);
                     case "<" -> x<y;case "<=" -> x<=y;case ">" -> x>y;case ">=" -> x>=y;
@@ -127,7 +179,7 @@ public final class TypedExpressionIr {
                 };
             }
             if(common==Type.FLOAT) {
-                float x=((Number)a).floatValue(),y=((Number)b).floatValue();
+                float x=asFloat(a),y=asFloat(b);
                 return switch(op) {
                     case "+" -> x+y;case "-" -> x-y;case "*" -> x*y;
                     case "<" -> x<y;case "<=" -> x<=y;case ">" -> x>y;case ">=" -> x>=y;
@@ -135,7 +187,7 @@ public final class TypedExpressionIr {
                 };
             }
             if(common==Type.DOUBLE) {
-                double x=((Number)a).doubleValue(),y=((Number)b).doubleValue();
+                double x=asDouble(a),y=asDouble(b);
                 return switch(op) {
                     case "+" -> x+y;case "-" -> x-y;case "*" -> x*y;
                     case "<" -> x<y;case "<=" -> x<=y;case ">" -> x>y;case ">=" -> x>=y;

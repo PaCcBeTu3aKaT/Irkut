@@ -22,7 +22,8 @@ public final class InterproceduralIr {
     private InterproceduralIr() {}
     public record Constant(Type type, Object value) {}
     private static boolean scalar(Type t) {
-        return t==Type.INT || t==Type.LONG || t==Type.FLOAT || t==Type.DOUBLE || t==Type.BOOL;
+        return t==Type.BYTE || t==Type.SHORT || t==Type.CHAR ||
+               t==Type.INT || t==Type.LONG || t==Type.FLOAT || t==Type.DOUBLE || t==Type.BOOL;
     }
     private static Ast.Expr returnExpression(FunctionSymbol symbol) {
         Ast.Function fn=symbol.syntax;

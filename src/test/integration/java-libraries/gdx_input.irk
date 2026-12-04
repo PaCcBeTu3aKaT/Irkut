@@ -1,0 +1,10 @@
+подключить com.badlogic.gdx.InputAdapter
+подключить com.badlogic.gdx.InputProcessor
+класс Ввод наследует InputAdapter {
+    переопределить функция keyDown(keycode: целое32): логическое {
+        вывести(keycode)
+        вернуть истина
+    }
+}
+пусть input: InputProcessor = новый Ввод()
+вывести(input.keyDown(29))

@@ -50,6 +50,8 @@ public final class SsaIr {
         if(expr instanceof Ast.Name name) {
             if(name.symbol!=null && name.field==null)uses.add(new Use(name,version(name.symbol,state),block));
         } else if(expr instanceof Ast.Unary u)read(u.value,state,block);
+        else if(expr instanceof Ast.TypeTest t)read(t.value,state,block);
+        else if(expr instanceof Ast.TypeCast c)read(c.value,state,block);
         else if(expr instanceof Ast.Binary b){read(b.left,state,block);read(b.right,state,block);}
         else if(expr instanceof Ast.Interpolated i){for(Ast.Expr part:i.parts)read(part,state,block);}
         else if(expr instanceof Ast.Call call){for(Ast.Argument a:call.arguments)read(a.value(),state,block);}
@@ -57,6 +59,17 @@ public final class SsaIr {
         else if(expr instanceof Ast.Member m)read(m.object,state,block);
         else if(expr instanceof Ast.NewObject obj){for(Ast.Argument a:obj.arguments)read(a.value(),state,block);}
         else if(expr instanceof Ast.ListLiteral list){for(Ast.Expr a:list.items)read(a,state,block);}
+        else if(expr instanceof Ast.AnonymousClass anon){for(Ast.Argument a:anon.superArguments)read(a.value(),state,block);}
+        else if(expr instanceof Ast.MethodRef ref){if(ref.boundReceiverExpr!=null)read(ref.boundReceiverExpr,state,block);}
+        else if(expr instanceof Ast.WhenExpr when){
+            read(when.subject,state,block);
+            Set<Symbol> writes=Collections.newSetFromMap(new IdentityHashMap<>());
+            for(Ast.WhenCase c:when.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)read(pat.value,state,block);
+                if(c.blockBody!=null)written(c.blockBody,writes);
+            }
+            for(Symbol sym:writes)state.put(sym,define(sym,block,"unknown",null,List.of()));
+        }
         // Captured lambda body has a separate JVM method and its own SSA scope.
     }
     private static void written(Ast.Stmt s,Set<Symbol> dest){
@@ -64,6 +77,7 @@ public final class SsaIr {
         else if(s instanceof Ast.Assign a && a.symbol!=null && a.field==null)dest.add(a.symbol);
         else if(s instanceof Ast.Block b){for(Ast.Stmt c:b.statements())written(c,dest);}
         else if(s instanceof Ast.If i){written(i.thenBlock(),dest);if(i.elseBlock()!=null)written(i.elseBlock(),dest);}
+        else if(s instanceof Ast.WhenStmt w){for(Ast.WhenCase c:w.cases)if(c.blockBody!=null)written(c.blockBody,dest);}
         else if(s instanceof Ast.While w)written(w.body(),dest);
         else if(s instanceof Ast.ForRange f){if(f.variable!=null)dest.add(f.variable);written(f.body,dest);}
         else if(s instanceof Ast.ForEach f){if(f.variable!=null)dest.add(f.variable);written(f.body,dest);}
@@ -81,6 +95,10 @@ public final class SsaIr {
         if(s instanceof Ast.Break || s instanceof Ast.Continue)return true;
         if(s instanceof Ast.Block b)return b.statements().stream().anyMatch(SsaIr::loopExit);
         if(s instanceof Ast.If i)return loopExit(i.thenBlock()) || (i.elseBlock()!=null && loopExit(i.elseBlock()));
+        if(s instanceof Ast.WhenStmt w){
+            for(Ast.WhenCase c:w.cases)if(c.blockBody!=null && loopExit(c.blockBody))return true;
+            return false;
+        }
         if(s instanceof Ast.TryCatch t){
             if(loopExit(t.body) || (t.finallyBlock!=null && loopExit(t.finallyBlock)))return true;
             for(Ast.Catch c:t.catches)if(loopExit(c.body))return true;
@@ -187,6 +205,23 @@ public final class SsaIr {
                 else process(using.body.statements(),new State(),body);
                 edges.add(new Edge(body,join,"cleanup"));
                 current=join;state.clear();
+            }else if(s instanceof Ast.ThisCall call){
+                for(Ast.Argument a:call.arguments())read(a.value(),state,current);
+            }else if(s instanceof Ast.WhenStmt when){
+                read(when.subject,state,current);
+                int join=block();
+                boolean hasElse=false;
+                for(Ast.WhenCase c:when.cases){
+                    if(c.isElse)hasElse=true;
+                    for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)read(pat.value,state,current);
+                    int branchBlock=block();
+                    edges.add(new Edge(current,branchBlock,c.isElse?"else":"case"));
+                    Flow f=c.blockBody!=null?process(c.blockBody.statements(),new State(),branchBlock):new Flow(branchBlock,true);
+                    if(f.live())edges.add(new Edge(f.exit(),join,"join"));
+                }
+                if(!hasElse)edges.add(new Edge(current,join,"fallthrough"));
+                current=join;
+                state.clear();
             }
         }
         return new Flow(current,true);
@@ -229,7 +264,8 @@ public final class SsaIr {
         return exit;
     }
     private static boolean primitive(Type t) {
-        return t==Type.INT||t==Type.LONG||t==Type.FLOAT||t==Type.DOUBLE||t==Type.BOOL;
+        return t==Type.BYTE||t==Type.SHORT||t==Type.CHAR||
+               t==Type.INT||t==Type.LONG||t==Type.FLOAT||t==Type.DOUBLE||t==Type.BOOL;
     }
     private static LocalFlowIr.Constant evaluate(Ast.Expr expr,Map<Ast.Name,LocalFlowIr.Constant> known) {
         if(expr==null || !primitive(expr.type))return null;
@@ -242,6 +278,8 @@ public final class SsaIr {
         if(e==null)return;
         if(e instanceof Ast.Name n)names.add(n);
         else if(e instanceof Ast.Unary u)expressionNames(u.value,names);
+        else if(e instanceof Ast.TypeTest t)expressionNames(t.value,names);
+        else if(e instanceof Ast.TypeCast c)expressionNames(c.value,names);
         else if(e instanceof Ast.Binary b) {
             expressionNames(b.left,names);expressionNames(b.right,names);
         }else if(e instanceof Ast.Interpolated i)
@@ -256,6 +294,17 @@ public final class SsaIr {
             for(Ast.Argument a:obj.arguments)expressionNames(a.value(),names);
         else if(e instanceof Ast.ListLiteral list)
             for(Ast.Expr part:list.items)expressionNames(part,names);
+        else if(e instanceof Ast.AnonymousClass anon)
+            for(Ast.Argument a:anon.superArguments)expressionNames(a.value(),names);
+        else if(e instanceof Ast.MethodRef ref) {
+            if(ref.boundReceiverExpr!=null)expressionNames(ref.boundReceiverExpr,names);
+        } else if(e instanceof Ast.WhenExpr when) {
+            expressionNames(when.subject,names);
+            for(Ast.WhenCase c:when.cases) {
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)expressionNames(pat.value,names);
+                if(c.exprBody!=null)expressionNames(c.exprBody,names);
+            }
+        }
     }
     /**
      * Compute immediate dominators in reverse postorder (Cooper-Harvey-Kennedy).

@@ -45,4 +45,31 @@ public final class Преобразования {
             throw new ОшибкаФормата("Невозможно преобразовать строку в дробное64: " + value);
         }
     }
+    public static byte байт(int value) {return (byte)value;}
+    public static byte байт(long value) {return (byte)value;}
+    public static byte байт(float value) {return (byte)целое32(value);}
+    public static byte байт(double value) {return (byte)целое32(value);}
+    public static byte байт(String value) {
+        try {return Byte.parseByte(value);} catch(NumberFormatException ex) {
+            throw new ОшибкаФормата("Невозможно преобразовать строку в байт: " + value);
+        }
+    }
+    public static short целое16(int value) {return (short)value;}
+    public static short целое16(long value) {return (short)value;}
+    public static short целое16(float value) {return (short)целое32(value);}
+    public static short целое16(double value) {return (short)целое32(value);}
+    public static short целое16(String value) {
+        try {return Short.parseShort(value);} catch(NumberFormatException ex) {
+            throw new ОшибкаФормата("Невозможно преобразовать строку в целое16: " + value);
+        }
+    }
+    public static char символ(int value) {return (char)value;}
+    public static char символ(long value) {return (char)value;}
+    public static char символ(float value) {return (char)целое32(value);}
+    public static char символ(double value) {return (char)целое32(value);}
+    public static char символ(String value) {
+        if(value==null || value.length()!=1)
+            throw new ОшибкаФормата("Невозможно преобразовать строку в символ: " + value);
+        return value.charAt(0);
+    }
 }

@@ -33,7 +33,8 @@ public final class LocalFlowIr {
         Env copy() {Env copy = new Env();copy.putAll(this);return copy;}
     }
     private static boolean supported(Type type) {
-        return type==Type.INT||type==Type.LONG||type==Type.FLOAT||type==Type.DOUBLE||type==Type.BOOL;
+        return type==Type.BYTE||type==Type.SHORT||type==Type.CHAR||
+               type==Type.INT||type==Type.LONG||type==Type.FLOAT||type==Type.DOUBLE||type==Type.BOOL;
     }
     public static Result analyze(List<Ast.Stmt> statements) {
         LocalFlowIr analyzer = new LocalFlowIr();
@@ -72,6 +73,8 @@ public final class LocalFlowIr {
                 if(value!=null && value.type()==name.type)dst.put(name,value);
             }
         } else if(expr instanceof Ast.Unary unary)visit(unary.value,env,dst);
+        else if(expr instanceof Ast.TypeTest test)visit(test.value,env,dst);
+        else if(expr instanceof Ast.TypeCast cast)visit(cast.value,env,dst);
         else if(expr instanceof Ast.Binary binary){visit(binary.left,env,dst);visit(binary.right,env,dst);}
         else if(expr instanceof Ast.Interpolated interpolated)
             for(Ast.Expr part:interpolated.parts)visit(part,env,dst);
@@ -85,6 +88,17 @@ public final class LocalFlowIr {
             for(Ast.Argument arg:object.arguments)visit(arg.value(),env,dst);
         } else if(expr instanceof Ast.ListLiteral literal){
             for(Ast.Expr part:literal.items)visit(part,env,dst);
+        } else if(expr instanceof Ast.AnonymousClass anon){
+            for(Ast.Argument arg:anon.superArguments)visit(arg.value(),env,dst);
+        } else if(expr instanceof Ast.MethodRef ref){
+            if(ref.boundReceiverExpr!=null)visit(ref.boundReceiverExpr,env,dst);
+        } else if(expr instanceof Ast.WhenExpr when){
+            if(when.subject!=null)visit(when.subject,env,dst);
+            Set<Symbol> writes=java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            for(Ast.WhenCase c:when.cases){
+                if(c.blockBody!=null)collectWrites(c.blockBody,writes);
+            }
+            for(Symbol sym:writes)env.remove(sym);
         }
         // Lambdas are compiled in another method: never propagate ambient mutable locals into them.
     }
@@ -235,12 +249,27 @@ public final class LocalFlowIr {
             }
             edge(tryBlock,end,"normal");
         } else if(s instanceof Ast.Using){env.clear();}
+        else if(s instanceof Ast.ThisCall call){
+            for(Ast.Argument arg:call.arguments())recordExpr(arg.value(),env);
+        } else if(s instanceof Ast.WhenStmt when){
+            recordExpr(when.subject,env);
+            int end=nextBlock();
+            for(Ast.WhenCase c:when.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)recordExpr(pat.value,env);
+                int branchBlock=nextBlock();
+                edge(block,branchBlock,c.isElse?"else":"case");
+                if(c.blockBody!=null)statements(c.blockBody.statements(),new Env(),branchBlock);
+                edge(branchBlock,end,"join");
+            }
+            env.clear();
+        }
     }
     private void collectWrites(Ast.Stmt stmt,Set<Symbol> writes){
         if(stmt instanceof Ast.Var v){if(v.symbol!=null)writes.add(v.symbol);}
         else if(stmt instanceof Ast.Assign a){if(a.symbol!=null)writes.add(a.symbol);}
         else if(stmt instanceof Ast.Block b){for(Ast.Stmt child:b.statements())collectWrites(child,writes);}
         else if(stmt instanceof Ast.If cond){collectWrites(cond.thenBlock(),writes);if(cond.elseBlock()!=null)collectWrites(cond.elseBlock(),writes);}
+        else if(stmt instanceof Ast.WhenStmt when){for(Ast.WhenCase c:when.cases)if(c.blockBody!=null)collectWrites(c.blockBody,writes);}
         else if(stmt instanceof Ast.While loop)collectWrites(loop.body(),writes);
         else if(stmt instanceof Ast.ForRange loop){if(loop.variable!=null)writes.add(loop.variable);collectWrites(loop.body,writes);}
         else if(stmt instanceof Ast.ForEach loop){if(loop.variable!=null)writes.add(loop.variable);collectWrites(loop.body,writes);}

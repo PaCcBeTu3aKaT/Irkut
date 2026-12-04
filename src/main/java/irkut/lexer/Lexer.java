@@ -15,7 +15,7 @@ public final class Lexer {
     private int bytePosition;
     private int line = 1;
     private int column = 1;
-    private int depth;
+    private final java.util.ArrayDeque<Character> delimiters = new java.util.ArrayDeque<>();
     private boolean afterOperator;
     private boolean importDirective;
     private boolean moduleDirective;
@@ -44,7 +44,7 @@ public final class Lexer {
             }
             if (code == '\n' || code == '\r') {
                 advance();
-                if (depth == 0 && !afterOperator) {
+                if ((delimiters.isEmpty() || delimiters.peek() == '{') && !afterOperator) {
                     emit(Token.Kind.NEWLINE, "\n", startByte, startLine, startColumn);
                 }
                 continue;
@@ -65,6 +65,11 @@ public final class Lexer {
                 if(interpolated)advance();
                 scanString(startByte,startLine,startColumn,interpolated);
                 afterOperator=false;
+                continue;
+            }
+            if (code == '\'') {
+                scanChar(startByte, startLine, startColumn);
+                afterOperator = false;
                 continue;
             }
             if (Character.isUnicodeIdentifierStart(code) || code == '_') {
@@ -104,7 +109,13 @@ public final class Lexer {
                     if (!end() && (peek() == '+' || peek() == '-')) text.appendCodePoint(advance());
                     while (!end() && (Character.isDigit(peek()) || peek() == '_')) text.appendCodePoint(advance());
                 }
-                if (!text.toString().matches("[0-9]+(?:_[0-9]+)*(?:\\.[0-9]+(?:_[0-9]+)*)?(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?")) {
+                if (!end() && (peek() == 'f' || peek() == 'F')) {
+                    int afterSuffix = nextCodePoint();
+                    if (afterSuffix == -1 || (!Character.isUnicodeIdentifierPart(afterSuffix) && afterSuffix != '_')) {
+                        text.appendCodePoint(advance());
+                    }
+                }
+                if (!text.toString().matches("[0-9]+(?:_[0-9]+)*(?:\\.[0-9]+(?:_[0-9]+)*)?(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?[fF]?")) {
                     error(startByte, startLine, startColumn, "Некорректные цифры или разделители числового литерала");
                 }
                 emit(Token.Kind.NUMBER, text.toString(), startByte, startLine, startColumn);
@@ -112,20 +123,68 @@ public final class Lexer {
                 continue;
             }
             String matched = null;
-            for (String operator : new String[]{"!==", "===", "?.", "??", "//", "=>", "->", "<=", ">=", "==", "!=", "..", "+=", "-=", "*=", "/=", "&&", "||"}) {
+            for (String operator : new String[]{
+                    ">>>=", "!==", "===", ">>>", ">>=", "<<=", "?.", "??", "//", "=>", "->", "::",
+                    "<<", ">>", "<=", ">=", "==", "!=", "..", "+=", "-=", "*=", "/=",
+                    "|=", "&=", "^=", "&&", "||"
+            }) {
                 if (source.startsWith(operator, position)) { matched = operator; break; }
             }
-            if (matched == null && "(){}[];:,+-*/%=<>.!?@".indexOf(code) >= 0) matched = new String(Character.toChars(code));
+            if (matched == null && "(){}[];:,+-*/%=<>.!?@|&^~".indexOf(code) >= 0) matched = new String(Character.toChars(code));
             if (matched == null) error(startByte, startLine, startColumn, "Недопустимый символ: " + new String(Character.toChars(code)));
             for (int i = 0; i < matched.length(); i++) advance();
-            if (matched.equals("(") || matched.equals("[")) depth++;
-            if (matched.equals(")") || matched.equals("]")) depth = Math.max(0, depth - 1);
+            if (matched.equals("(") || matched.equals("[") || matched.equals("{")) delimiters.push(matched.charAt(0));
+            else if (matched.equals(")") && !delimiters.isEmpty() && delimiters.peek() == '(') delimiters.pop();
+            else if (matched.equals("]") && !delimiters.isEmpty() && delimiters.peek() == '[') delimiters.pop();
+            else if (matched.equals("}") && !delimiters.isEmpty() && delimiters.peek() == '{') delimiters.pop();
             emit(Token.Kind.SYMBOL, matched, startByte, startLine, startColumn);
-            afterOperator = "+ - * / // % = == != < <= > >= && || ?? , . ?. => ->".contains(" " + matched + " ");
+            afterOperator = "+ - * / // % | & ^ ~ << >> >>> |= &= ^= <<= >>= >>>= = == != < <= > >= && || ?? , . ?. => -> ::".contains(" " + matched + " ");
             if(importDirective && matched.equals("*")) afterOperator=false;
         }
         tokens.add(new Token(Token.Kind.EOF, "", bytePosition, bytePosition, line, column, line, column));
         return tokens;
+    }
+
+    private void scanChar(int startByte, int startLine, int startColumn) {
+        advance(); // opening '\''
+        if (end() || peek() == '\n' || peek() == '\r') error(startByte, startLine, startColumn, "Незакрытый символьный литерал");
+        int character = advance();
+        char value;
+        if (character == '\'') error(startByte, startLine, startColumn, "Пустой символьный литерал");
+        if (character == '\\') {
+            if (end()) error(startByte, startLine, startColumn, "Незакрытая управляющая последовательность");
+            int escaped = advance();
+            value = switch (escaped) {
+                case 'n' -> '\n';
+                case 'r' -> '\r';
+                case 't' -> '\t';
+                case '0' -> '\0';
+                case '\'' -> '\'';
+                case '"' -> '"';
+                case '\\' -> '\\';
+                case 'u' -> {
+                    if (end() || peek() != '{') error(startByte, startLine, startColumn, "Ожидалась Unicode-последовательность \\u{HEX}");
+                    advance();
+                    StringBuilder hex = new StringBuilder();
+                    while (!end() && peek() != '}' && hex.length() < 6) hex.appendCodePoint(advance());
+                    if (end() || advance() != '}') error(startByte, startLine, startColumn, "Незакрытый Unicode escape");
+                    try {
+                        int point = Integer.parseInt(hex.toString(), 16);
+                        if (point < 0 || point > 0xFFFF) throw new NumberFormatException();
+                        yield (char) point;
+                    } catch (NumberFormatException ex) {
+                        error(startByte, startLine, startColumn, "Символьный литерал поддерживает коды 0..FFFF");
+                        yield '\0';
+                    }
+                }
+                default -> { error(startByte, startLine, startColumn, "Неизвестная управляющая последовательность"); yield '\0'; }
+            };
+        } else {
+            if (character > 0xFFFF) error(startByte, startLine, startColumn, "Символьный литерал должен помещаться в UTF-16 char");
+            value = (char) character;
+        }
+        if (end() || advance() != '\'') error(startByte, startLine, startColumn, "Символьный литерал должен содержать ровно один символ");
+        emit(Token.Kind.CHAR, String.valueOf(value), startByte, startLine, startColumn);
     }
 
     private void scanString(int startByte,int startLine,int startColumn,boolean interpolated) {
@@ -237,7 +296,7 @@ public final class Lexer {
 
     private void emit(Token.Kind kind, String text, int startByte, int startLine, int startColumn) {
         if(kind==Token.Kind.WORD && !importDirective && !moduleDirective &&
-                (tokens.isEmpty() || !tokens.getLast().text().equals(".")))
+                (tokens.isEmpty() || (!tokens.getLast().text().equals(".") && !tokens.getLast().text().equals("::"))))
             text=language.canonical(text);
         tokens.add(new Token(kind, text, startByte, bytePosition, startLine, startColumn, line, column));
         if(kind==Token.Kind.NEWLINE || kind==Token.Kind.SYMBOL && text.equals(";")) {

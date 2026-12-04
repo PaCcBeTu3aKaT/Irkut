@@ -21,7 +21,8 @@ public final class EffectIr {
         public Effect join(Effect other) {return ordinal() >= other.ordinal() ? this : other;}
     }
     private static boolean scalar(Type type) {
-        return type==Type.INT||type==Type.LONG||type==Type.FLOAT||type==Type.DOUBLE||type==Type.BOOL;
+        return type==Type.BYTE||type==Type.SHORT||type==Type.CHAR||
+               type==Type.INT||type==Type.LONG||type==Type.FLOAT||type==Type.DOUBLE||type==Type.BOOL;
     }
     private static boolean local(Ast.Name name,Set<Symbol> only) {
         return name.field==null && name.symbol!=null && scalar(name.type) && name.type==name.symbol.type &&
@@ -36,7 +37,7 @@ public final class EffectIr {
         if(e instanceof Ast.Name name)return local(name,permittedLocals)?Effect.TOTAL:Effect.OBSERVABLE;
         if(e instanceof Ast.Unary unary) {
             Effect child=classify(unary.value,permittedLocals);
-            if(!scalar(e.type)||!List.of("+","-","!","не").contains(unary.operator))return Effect.OBSERVABLE;
+            if(!scalar(e.type)||!List.of("+","-","!","не","~").contains(unary.operator))return Effect.OBSERVABLE;
             return child;
         }
         if(e instanceof Ast.Binary binary) {
@@ -49,7 +50,7 @@ public final class EffectIr {
                 return a.join(b).join(Effect.MAY_THROW);
             if(binary.operator.equals("/"))
                 return (e.type==Type.FLOAT||e.type==Type.DOUBLE)?a.join(b):a.join(b).join(Effect.MAY_THROW);
-            if(!List.of("+","-","*","<","<=",">",">=","==","!=","и","или","&&","||")
+            if(!List.of("+","-","*","|","&","^","<<",">>",">>>","<","<=",">",">=","==","!=","и","или","&&","||")
                     .contains(binary.operator))return Effect.OBSERVABLE;
             return a.join(b);
         }

@@ -15,11 +15,15 @@ public final class Ast {
 
     public record AnnotationUse(Token token,String typeName,java.util.Map<String,Object> values) {}
 
-    public sealed interface Stmt permits Var, Assign, MemberAssign, Print, If, While, Block, Function, Klass, Return, ExpressionStmt, SuperCall, IndexAssign, ForRange, ForEach, Break, Continue, Throw, TryCatch, Using {}
+    public sealed interface Stmt permits Var, Assign, MemberAssign, Print, If, While, Block, Function, Klass, Return, ExpressionStmt, SuperCall, ThisCall, IndexAssign, ForRange, ForEach, Break, Continue, Throw, TryCatch, Using, WhenStmt {}
+
+    public record EnumEntry(Token token, String name, List<Argument> arguments) {
+        public EnumEntry { arguments = List.copyOf(arguments); }
+    }
 
     public static final class Klass implements Stmt {
         public final Token token;
-        public final String name;
+        public String name;
         public List<AnnotationUse> annotations=List.of();
         public List<String> typeParameters = List.of();
         public java.util.Map<String,String> typeBounds = java.util.Map.of();
@@ -30,11 +34,15 @@ public final class Ast {
         public final List<Field> fields;
         public final List<Function> methods;
         public final Function constructor;
+        public final List<Function> constructors;
         public final String parent;
         public final List<String> interfaces;
         public final boolean interfaceType;
         public final boolean abstractType;
         public final boolean finalType;
+        public boolean enumType;
+        public boolean anonymousType;
+        public List<EnumEntry> enumEntries = List.of();
         public final java.util.List<Klass> nestedTypes = new java.util.ArrayList<>();
         public String enclosingName;
         public boolean publicAccess = true;
@@ -42,8 +50,15 @@ public final class Ast {
         public boolean moduleInternal;
         public Klass(Token token, String name, List<Field> fields, List<Function> methods, Function constructor,
                      String parent, List<String> interfaces, boolean interfaceType, boolean abstractType, boolean finalType) {
+            this(token, name, fields, methods, constructor == null ? List.of() : List.of(constructor),
+                    parent, interfaces, interfaceType, abstractType, finalType);
+        }
+        public Klass(Token token, String name, List<Field> fields, List<Function> methods, List<Function> constructors,
+                     String parent, List<String> interfaces, boolean interfaceType, boolean abstractType, boolean finalType) {
             this.token = token; this.name = name;
-            this.fields = List.copyOf(fields); this.methods = List.copyOf(methods); this.constructor = constructor;
+            this.fields = List.copyOf(fields); this.methods = List.copyOf(methods);
+            this.constructors = List.copyOf(constructors);
+            this.constructor = this.constructors.isEmpty() ? null : this.constructors.getFirst();
             this.parent = parent; this.interfaces = List.copyOf(interfaces);
             this.interfaceType = interfaceType; this.abstractType = abstractType; this.finalType = finalType;
         }
@@ -61,6 +76,7 @@ public final class Ast {
         public Function setter;
         public boolean publicAccess;
         public boolean protectedAccess;
+        public boolean moduleInternal;
         public boolean staticMember;
         public boolean computed() { return getter != null || setter != null; }
         public Field(Token token, String name, boolean property, boolean mutable, String declaredType, Expr init) {
@@ -99,6 +115,7 @@ public final class Ast {
         public boolean overrideMethod;
         public boolean publicAccess = true;
         public boolean protectedAccess;
+        public boolean moduleInternal;
         public boolean staticMember;
         public Function(Token token, String name, List<Parameter> parameters, String declaredReturnType, Block body, Expr expressionBody) {
             this.token = token;
@@ -130,11 +147,19 @@ public final class Ast {
         public final Token token;
         public final Expr receiver;
         public final Expr index;
+        public final String operator;
         public final Expr value;
         public MethodCall lowered;
-        public Class<?> javaArrayComponent;
+        public MethodCall getterCall;
+        public irkut.interop.JavaInterop.JavaType javaArrayComponent;
+        public Symbol receiverTemp;
+        public Symbol indexTemp;
+        public Symbol valueTemp;
         public IndexAssign(Token token,Expr receiver,Expr index,Expr value) {
-            this.token=token;this.receiver=receiver;this.index=index;this.value=value;
+            this(token,receiver,index,"=",value);
+        }
+        public IndexAssign(Token token,Expr receiver,Expr index,String operator,Expr value) {
+            this.token=token;this.receiver=receiver;this.index=index;this.operator=operator;this.value=value;
         }
     }
     public static final class ForRange implements Stmt {
@@ -156,8 +181,10 @@ public final class Ast {
         public final Block body;
         public Symbol variable;
         public Symbol iterator;
-        // Index for direct iteration over Irkut arrays; absent for generic Iterable loops.
+        // Index for direct iteration over Irkut or Java arrays; absent for generic Iterable loops.
         public Symbol index;
+        public irkut.interop.JavaInterop.JavaType javaArrayComponent;
+        public String irkutArrayElementClass;
         public ForEach(Token token,String name,Expr collection,Block body) {
             this.token=token;this.name=name;this.collection=collection;this.body=body;
         }
@@ -200,8 +227,66 @@ public final class Ast {
     public record Break(Token token) implements Stmt {}
     public record Continue(Token token) implements Stmt {}
     public record Return(Token token, Expr value) implements Stmt {}
-    public record SuperCall(Token token, List<Argument> arguments) implements Stmt {
-        public SuperCall { arguments = List.copyOf(arguments); }
+    public static final class SuperCall implements Stmt {
+        public final Token token;
+        public final List<Argument> arguments;
+        public FunctionSymbol target;
+        public irkut.ir.InvocationPlan invocation;
+        public irkut.interop.JavaInterop.ResolvedConstructor javaConstructor;
+        public SuperCall(Token token, List<Argument> arguments) {
+            this.token = token;
+            this.arguments = List.copyOf(arguments);
+        }
+        public Token token() { return token; }
+        public List<Argument> arguments() { return arguments; }
+    }
+    public static final class ThisCall implements Stmt {
+        public final Token token;
+        public final List<Argument> arguments;
+        public FunctionSymbol target;
+        public irkut.ir.InvocationPlan invocation;
+        public ThisCall(Token token, List<Argument> arguments) {
+            this.token = token;
+            this.arguments = List.copyOf(arguments);
+        }
+        public Token token() { return token; }
+        public List<Argument> arguments() { return arguments; }
+    }
+    public static final class WhenPattern {
+        public final Token token;
+        public final boolean typeCheck;
+        public final String targetType;
+        public final Expr value;
+        public String jvmInternal;
+        public Type targetSemanticType;
+        public boolean alwaysFalse;
+        public boolean alwaysTrue;
+        public WhenPattern(Token token, Expr value) {
+            this.token = token; this.typeCheck = false; this.targetType = null; this.value = value;
+        }
+        public WhenPattern(Token token, String targetType) {
+            this.token = token; this.typeCheck = true; this.targetType = targetType; this.value = null;
+        }
+    }
+    public static final class WhenCase {
+        public final Token token;
+        public final List<WhenPattern> patterns;
+        public final boolean isElse;
+        public final Block blockBody;
+        public final Expr exprBody;
+        public WhenCase(Token token, List<WhenPattern> patterns, boolean isElse, Block blockBody, Expr exprBody) {
+            this.token = token; this.patterns = List.copyOf(patterns); this.isElse = isElse;
+            this.blockBody = blockBody; this.exprBody = exprBody;
+        }
+    }
+    public static final class WhenStmt implements Stmt {
+        public final Token token;
+        public final Expr subject;
+        public final List<WhenCase> cases;
+        public Symbol subjectTemp;
+        public WhenStmt(Token token, Expr subject, List<WhenCase> cases) {
+            this.token = token; this.subject = subject; this.cases = List.copyOf(cases);
+        }
     }
     public record ExpressionStmt(Token token, Expr value) implements Stmt {}
 
@@ -242,13 +327,83 @@ public final class Ast {
     public record While(Token token, Expr condition, Block body) implements Stmt {}
     public record Block(List<Stmt> statements) implements Stmt {}
 
-    public abstract static sealed class Expr permits Literal, Interpolated, Name, Unary, Binary, Call, Lambda, NewObject, Member, MethodCall, ListLiteral {
+    public abstract static sealed class Expr permits Literal, Interpolated, Name, Unary, Binary, Call, Lambda, NewObject, Member, MethodCall, ListLiteral, ClassLiteral, TypeTest, TypeCast, WhenExpr, AnonymousClass, MethodRef {
         public final Token token;
         public Type type;
         public String className;
         public boolean platformNullable;
         public String genericType;
         protected Expr(Token token) { this.token = token; }
+    }
+    public static final class WhenExpr extends Expr {
+        public final Expr subject;
+        public final List<WhenCase> cases;
+        public Symbol subjectTemp;
+        public WhenExpr(Token token, Expr subject, List<WhenCase> cases) {
+            super(token); this.subject = subject; this.cases = List.copyOf(cases);
+        }
+    }
+    public static final class AnonymousClass extends Expr {
+        public final String superTypeName;
+        public final List<Argument> superArguments;
+        public final Klass klass;
+        public List<Symbol> captures = List.of();
+        public irkut.semantic.SemanticAnalyzer.ClassSymbol resolvedClass;
+        public FunctionSymbol resolvedSuperCtor;
+        public irkut.ir.InvocationPlan superInvocation;
+        public irkut.interop.JavaInterop.ResolvedConstructor javaSuperConstructor;
+        public AnonymousClass(Token token, String superTypeName, List<Argument> superArguments, Klass klass) {
+            super(token);
+            this.superTypeName = superTypeName;
+            this.superArguments = List.copyOf(superArguments);
+            this.klass = klass;
+        }
+    }
+    public static final class MethodRef extends Expr {
+        public final Expr receiver;
+        public final String memberName;
+        public final boolean constructorRef;
+        public Lambda desugared;
+        public Expr boundReceiverExpr;
+        public Symbol boundReceiverTemp;
+        public MethodRef(Token token, Expr receiver, String memberName, boolean constructorRef) {
+            super(token);
+            this.receiver = receiver;
+            this.memberName = memberName;
+            this.constructorRef = constructorRef;
+        }
+    }
+    public static final class TypeTest extends Expr {
+        public final Expr value;
+        public final String targetType;
+        public String jvmInternal;
+        public Type targetSemanticType;
+        public boolean alwaysFalse;
+        public boolean alwaysTrue;
+        public TypeTest(Token token, Expr value, String targetType) {
+            super(token); this.value = value; this.targetType = targetType;
+        }
+    }
+    public static final class TypeCast extends Expr {
+        public final Expr value;
+        public final String targetType;
+        public final boolean safe;
+        public String jvmInternal;
+        public Type targetSemanticType;
+        public boolean needsNullCheck;
+        public boolean primitiveCast;
+        public boolean unboxCast;
+        public boolean boxCast;
+        public boolean alwaysNull;
+        public TypeCast(Token token, Expr value, String targetType, boolean safe) {
+            super(token); this.value = value; this.targetType = targetType; this.safe = safe;
+        }
+    }
+    public static final class ClassLiteral extends Expr {
+        public final String typeName;
+        public String jvmInternal;
+        public String primitiveOwner;
+        public ClassLiteral(Token token, String typeName) { super(token); this.typeName = typeName; }
     }
     public static final class ListLiteral extends Expr {
         public final List<Expr> items;
@@ -261,8 +416,10 @@ public final class Ast {
         public irkut.semantic.SemanticAnalyzer.FunctionSymbol target;
         public irkut.ir.InvocationPlan invocation;
         public irkut.interop.JavaInterop.ResolvedConstructor javaConstructor;
+        public irkut.interop.JavaInterop.BinaryCallPlan binaryConstructorPlan;
         public String resolvedClass;
-        public Class<?> javaArrayComponent;
+        public irkut.interop.JavaInterop.JavaType javaArrayComponent;
+        public String irkutArrayElementClass;
         public NewObject(Token token, String name, List<Argument> arguments) {
             super(token); this.name = name; this.arguments = List.copyOf(arguments);
         }
@@ -273,8 +430,11 @@ public final class Ast {
         public final String name;
         public irkut.semantic.SemanticAnalyzer.FieldSymbol field;
         public irkut.interop.JavaInterop.ResolvedField javaField;
+        public irkut.interop.JavaInterop.BinaryProperty binaryProperty;
         public boolean collectionSizeProperty;
         public boolean javaArrayLength;
+        public String classLiteralJvm;
+        public String primitiveClassOwner;
         public Member(Token token, Expr object, String name) { this(token,object,name,false); }
         public Member(Token token, Expr object, String name, boolean safe) {
             super(token); this.object = object; this.name = name; this.safe=safe;
@@ -284,12 +444,13 @@ public final class Ast {
         public final Expr object;
         public final boolean safe;
         public boolean indexSyntax;
-        public Class<?> javaArrayComponent;
+        public irkut.interop.JavaInterop.JavaType javaArrayComponent;
         public final String name;
         public final List<Argument> arguments;
         public irkut.semantic.SemanticAnalyzer.FunctionSymbol target;
         public irkut.ir.InvocationPlan invocation;
         public irkut.interop.JavaInterop.ResolvedMethod javaMethod;
+        public irkut.interop.JavaInterop.BinaryCallPlan binaryMethodPlan;
         public MethodCall(Token token, Expr object, String name, List<Argument> arguments) {this(token,object,name,arguments,false);}
         public MethodCall(Token token, Expr object, String name, List<Argument> arguments, boolean safe) {
             super(token); this.object = object; this.name = name; this.arguments = List.copyOf(arguments); this.safe=safe;
@@ -302,9 +463,19 @@ public final class Ast {
         public final List<Parameter> parameters;
         public final Block blockBody;
         public Type resultType;
+        public String resultClass;
+        public String resultGeneric;
         public String samInterface;
         public String samMethod;
+        public String samDescriptor;
+        public String instantiatedDescriptor;
+        public List<String> samParamDescriptors = List.of();
+        public String samReturnDescriptor;
+        public boolean boxReturn;
+        public irkut.interop.JavaInterop.JavaType boxReturnTarget;
+        public boolean discardExpressionResult;
         public Symbol parameterSymbol;
+        public Symbol returnTemp;
         public List<Symbol> locals = List.of();
         public List<Symbol> captures = List.of();
         public int maxLocals;

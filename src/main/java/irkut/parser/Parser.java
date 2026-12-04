@@ -14,15 +14,20 @@ public final class Parser {
             Map.entry("??", 0),
             Map.entry("или", 1), Map.entry("||", 1),
             Map.entry("и", 2), Map.entry("&&", 2),
-            Map.entry("==", 3), Map.entry("!=", 3), Map.entry("===", 3), Map.entry("!==", 3),
-            Map.entry("<", 4), Map.entry("<=", 4), Map.entry(">", 4), Map.entry(">=", 4),
-            Map.entry("+", 5), Map.entry("-", 5),
-            Map.entry("*", 6), Map.entry("/", 6), Map.entry("//", 6), Map.entry("%", 6));
-    private static final List<String> TYPES = List.of("целое32", "целое64", "дробное64", "дробное32", "логическое", "строка", "число", "ничего");
+            Map.entry("|", 3),
+            Map.entry("^", 4),
+            Map.entry("&", 5),
+            Map.entry("==", 6), Map.entry("!=", 6), Map.entry("===", 6), Map.entry("!==", 6),
+            Map.entry("<", 7), Map.entry("<=", 7), Map.entry(">", 7), Map.entry(">=", 7),
+            Map.entry("<<", 8), Map.entry(">>", 8), Map.entry(">>>", 8),
+            Map.entry("+", 9), Map.entry("-", 9),
+            Map.entry("*", 10), Map.entry("/", 10), Map.entry("//", 10), Map.entry("%", 10));
+    private static final List<String> TYPES = List.of("байт", "целое16", "символ", "целое32", "целое64", "дробное64", "дробное32", "логическое", "строка", "число", "ничего");
     private final List<Token> tokens;
     private final String file;
     private int index;
     private String enclosingPrefix = "";
+    private int anonymousCounter;
 
     public Parser(String file, List<Token> tokens) {
         this.file = file;
@@ -50,10 +55,12 @@ public final class Parser {
             Ast.Stmt next;
             if (match("внутренний")) {
                 Token modifier=previous();
-                if (!match("класс") && !match("интерфейс"))
-                    throw error(modifier,"внутренний применим только к классу или интерфейсу верхнего уровня");
+                if (!match("класс") && !match("интерфейс") && !match("перечисление"))
+                    throw error(modifier,"внутренний применим только к классу, интерфейсу или перечислению верхнего уровня");
                 Token kind=previous();
-                next=klass(kind,kind.text().equals("интерфейс"),kind.text().equals("интерфейс"),false);
+                next = kind.text().equals("перечисление")
+                        ? enumKlass(kind)
+                        : klass(kind,kind.text().equals("интерфейс"),kind.text().equals("интерфейс"),false);
                 ((Ast.Klass)next).publicAccess=false;
                 ((Ast.Klass)next).moduleInternal=true;
                 if(module.isBlank())throw error(modifier,"внутренний тип требует объявление модуль");
@@ -65,6 +72,7 @@ public final class Parser {
                 expect("класс");
                 next=klass(previous(), false, false, true);
             } else if (match("интерфейс")) next=klass(previous(), true, true, false);
+            else if (match("перечисление")) next=enumKlass(previous());
             else if (match("класс")) next=klass(previous(), false, false, false);
             else if (match("функция")) next=function(previous());
             else {
@@ -83,7 +91,7 @@ public final class Parser {
             if (statement instanceof Ast.Klass klass) {
                 klass.module = module; klass.sourceFile = file; klass.imports = List.copyOf(imports);
                 for(Ast.Function method:klass.methods){method.module=module;method.sourceFile=file;method.imports=List.copyOf(imports);}
-                if(klass.constructor!=null){klass.constructor.module=module;klass.constructor.sourceFile=file;klass.constructor.imports=List.copyOf(imports);}
+                for(Ast.Function ctor:klass.constructors){ctor.module=module;ctor.sourceFile=file;ctor.imports=List.copyOf(imports);}
                 for(Ast.Field field:klass.fields) {
                     if(field.getter!=null){field.getter.module=module;field.getter.sourceFile=file;field.getter.imports=List.copyOf(imports);}
                     if(field.setter!=null){field.setter.module=module;field.setter.sourceFile=file;field.setter.imports=List.copyOf(imports);}
@@ -145,6 +153,61 @@ public final class Parser {
         return name.toString();
     }
 
+    private boolean isEnumMemberStarter() {
+        return peek("@") || peek("свойство") || peek("перем") || peek("пусть") || peek("создать") || peek("функция")
+                || peek("публичный") || peek("публичная") || peek("публичное")
+                || peek("приватный") || peek("приватная") || peek("приватное")
+                || peek("защищённый") || peek("защищённая") || peek("защищённое")
+                || peek("общий") || peek("статический") || peek("переопределить")
+                || peek("окончательный") || peek("окончательная") || peek("окончательное")
+                || peek("абстрактный") || peek("абстрактная") || peek("абстрактное")
+                || peek("класс") || peek("интерфейс") || peek("перечисление");
+    }
+
+    private Ast.Klass enumKlass(Token keyword) {
+        Token className = expectKind(Kind.WORD);
+        String binaryName = enclosingPrefix + className.text();
+        if (peek("<")) throw error(current(), "Перечисление не может иметь параметры типа");
+        if (match("наследует")) throw error(previous(), "Перечисление не может наследовать класс");
+        List<String> implemented = new ArrayList<>();
+        if (match("реализует")) {
+            implemented.add(parseType());
+            while (match(",")) implemented.add(parseType());
+        }
+        skipNewlines();
+        expect("{");
+        separators();
+        List<Ast.EnumEntry> entries = new ArrayList<>();
+        if (!peek(";") && !peek("}") && !isEnumMemberStarter()) {
+            while (!peek(";") && !peek("}") && !atEnd()) {
+                if (isEnumMemberStarter()) break;
+                Token entryName = expectKind(Kind.WORD);
+                List<Ast.Argument> entryArgs = peek("(") ? arguments() : List.of();
+                entries.add(new Ast.EnumEntry(entryName, entryName.text(), entryArgs));
+                skipNewlines();
+                if (match(",")) {
+                    skipNewlines();
+                    if (peek(";") || peek("}") || isEnumMemberStarter()) break;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (match(";")) separators();
+        List<Ast.Field> fields = new ArrayList<>();
+        List<Ast.Function> methods = new ArrayList<>();
+        List<Ast.Klass> nested = new ArrayList<>();
+        List<Ast.Function> constructors = new ArrayList<>();
+        parseClassMembers(binaryName, false, true, false, fields, methods, nested, constructors);
+        expect("}");
+        Ast.Klass result = new Ast.Klass(keyword, binaryName, fields, methods, constructors,
+                null, implemented, false, false, true);
+        result.enumType = true;
+        result.enumEntries = List.copyOf(entries);
+        result.nestedTypes.addAll(nested);
+        return result;
+    }
+
     private Ast.Klass klass(Token keyword, boolean iface, boolean abstractType, boolean finalType) {
         Token className = expectKind(Kind.WORD);
         String binaryName=enclosingPrefix+className.text();
@@ -170,11 +233,25 @@ public final class Parser {
         List<Ast.Field> fields = new ArrayList<>();
         List<Ast.Function> methods = new ArrayList<>();
         List<Ast.Klass> nested = new ArrayList<>();
-        Ast.Function constructor = null;
+        List<Ast.Function> constructors = new ArrayList<>();
+        parseClassMembers(binaryName, iface, false, false, fields, methods, nested, constructors);
+        expect("}");
+        Ast.Klass result = new Ast.Klass(keyword, binaryName, fields, methods, constructors,
+                parent, implemented, iface, abstractType, finalType);
+        result.typeParameters=typeParameters;
+        result.typeBounds=bounds;
+        result.nestedTypes.addAll(nested);
+        return result;
+    }
+
+    private void parseClassMembers(String binaryName, boolean iface, boolean enumType, boolean anonymous,
+                                   List<Ast.Field> fields, List<Ast.Function> methods,
+                                   List<Ast.Klass> nested, List<Ast.Function> constructors) {
         while (!peek("}") && !atEnd()) {
             List<Ast.AnnotationUse> annotations=parseAnnotations();
             Boolean publicAccess = null;
             boolean protectedAccess = false;
+            boolean moduleInternal = false;
             boolean staticMember = false;
             while (true) {
                 if (match("публичный") || match("публичная") || match("публичное")) {
@@ -186,22 +263,28 @@ public final class Parser {
                 } else if(match("защищённый") || match("защищённая") || match("защищённое")) {
                     if(publicAccess!=null)throw error(previous(),"Модификатор доступа объявлен повторно");
                     publicAccess=false; protectedAccess=true;
+                } else if(match("внутренний") || match("внутренняя") || match("внутреннее")) {
+                    if(publicAccess!=null)throw error(previous(),"Модификатор доступа объявлен повторно");
+                    publicAccess=true; moduleInternal=true;
                 } else if(match("общий") || match("статический")) {
                     if(staticMember)throw error(previous(),"Повторный модификатор общего члена");
                     staticMember=true;
                 } else break;
             }
-            if (peek("класс") || peek("интерфейс")) {
-                if(iface)throw error(current(),"Вложенный тип внутри интерфейса пока не поддерживается");
+            if (peek("класс") || peek("интерфейс") || peek("перечисление")) {
+                if(iface || anonymous)throw error(current(),"Вложенный тип здесь не поддерживается");
                 Token innerToken=consume();
                 String previousPrefix=enclosingPrefix;
                 enclosingPrefix=binaryName+"$";
                 Ast.Klass inner;
-                try {inner=klass(innerToken,innerToken.text().equals("интерфейс"),innerToken.text().equals("интерфейс"),false);}
-                finally {enclosingPrefix=previousPrefix;}
+                try {
+                    inner = innerToken.text().equals("перечисление")
+                            ? enumKlass(innerToken)
+                            : klass(innerToken,innerToken.text().equals("интерфейс"),innerToken.text().equals("интерфейс"),false);
+                } finally {enclosingPrefix=previousPrefix;}
                 inner.enclosingName=binaryName;inner.annotations=annotations;
                 inner.publicAccess=publicAccess==null || publicAccess;
-                inner.protectedAccess=protectedAccess;
+                inner.protectedAccess=protectedAccess; inner.moduleInternal=moduleInternal;
                 nested.add(inner);
                 separators();
                 continue;
@@ -222,7 +305,7 @@ public final class Parser {
                 if (match("=")) init = expression(0);
                 Ast.Field field = new Ast.Field(token, name.text(), true, mut.text().equals("перем"), declared, init);
                 field.publicAccess = publicAccess == null || publicAccess;
-                field.protectedAccess=protectedAccess;field.staticMember=staticMember;
+                field.protectedAccess=protectedAccess;field.moduleInternal=moduleInternal;field.staticMember=staticMember;
                 if (peek("{")) {
                     if (declared == null) throw error(token, "Вычисляемое свойство требует явный тип");
                     if (init != null) throw error(token, "Вычисляемое свойство не может иметь автоматический инициализатор");
@@ -234,7 +317,7 @@ public final class Parser {
                             field.getter = new Ast.Function(accessor, "get"+Character.toUpperCase(name.text().charAt(0))+name.text().substring(1),
                                     List.of(), declared, block(), null);
                             field.getter.publicAccess = field.publicAccess;
-                            field.getter.protectedAccess=protectedAccess;field.getter.staticMember=staticMember;
+                            field.getter.moduleInternal=moduleInternal;field.getter.protectedAccess=protectedAccess;field.getter.staticMember=staticMember;
                         } else if (match("установить")) {
                             if (!field.mutable) throw error(previous(), "Нельзя установить неизменяемое свойство");
                             if (field.setter != null) throw error(previous(), "Повторный установить");
@@ -247,7 +330,7 @@ public final class Parser {
                             field.setter = new Ast.Function(accessor, "set"+Character.toUpperCase(name.text().charAt(0))+name.text().substring(1),
                                     List.of(new Ast.Parameter(param,param.text(),ptype,null)), "ничего", block(), null);
                             field.setter.publicAccess = field.publicAccess;
-                            field.setter.protectedAccess=protectedAccess;field.setter.staticMember=staticMember;
+                            field.setter.moduleInternal=moduleInternal;field.setter.protectedAccess=protectedAccess;field.setter.staticMember=staticMember;
                         } else throw error(current(), "Вычисляемое свойство ожидает получить или установить");
                         separators();
                     }
@@ -272,23 +355,28 @@ public final class Parser {
                 endStatement();
                 Ast.Field field = new Ast.Field(mut, name.text(), false, mut.text().equals("перем"), declared, init);
                 field.publicAccess = publicAccess != null && publicAccess;
-                field.protectedAccess=protectedAccess;field.staticMember=staticMember;
+                field.protectedAccess=protectedAccess;field.moduleInternal=moduleInternal;field.staticMember=staticMember;
                 field.annotations=annotations;fields.add(field);
             } else if (match("создать")) {
-                if (iface || overriding || finalMethod || abstractMethod || staticMember || Boolean.FALSE.equals(publicAccess))
-                    throw error(previous(), "Недопустимый конструктор или неподдерживаемая приватность конструктора");
+                if (iface || anonymous || overriding || finalMethod || abstractMethod || staticMember)
+                    throw error(previous(), "Недопустимый конструктор создать в этом объявлении");
+                if (enumType && Boolean.TRUE.equals(publicAccess))
+                    throw error(previous(), "Конструктор перечисления не может быть публичным");
                 Token ctor = previous();
-                if (constructor != null) throw error(ctor, "Для класса допускается один конструктор");
-                constructor = functionTail(ctor, "<init>", true);
-                constructor.annotations=annotations;
-                constructor.ownerClass = binaryName; constructor.constructor = true;
+                Ast.Function parsedCtor = functionTail(ctor, "<init>", true);
+                parsedCtor.annotations=annotations;
+                parsedCtor.ownerClass = binaryName; parsedCtor.constructor = true;
+                parsedCtor.publicAccess = enumType ? false : (publicAccess == null || publicAccess);
+                parsedCtor.protectedAccess = enumType ? false : protectedAccess;
+                parsedCtor.moduleInternal=moduleInternal;
+                constructors.add(parsedCtor);
             } else if (match("функция")) {
                 Token methodToken = previous();
                 Ast.Function method = functionTail(methodToken, expectKind(Kind.WORD).text(), false, iface || abstractMethod);
                 method.annotations=annotations;method.ownerClass = binaryName;
                 method.overrideMethod = overriding;
                 method.publicAccess = publicAccess == null || publicAccess;
-                method.protectedAccess=protectedAccess;method.staticMember=staticMember;
+                method.moduleInternal=moduleInternal;method.protectedAccess=protectedAccess;method.staticMember=staticMember;
                 if(iface && !method.publicAccess)throw error(methodToken,"Приватные методы интерфейсов в этом профиле не поддерживаются");
                 if(overriding && !method.publicAccess && !protectedAccess)throw error(methodToken,"Переопределяющий метод не может быть приватным");
                 if(overriding && staticMember)throw error(methodToken,"Общий метод не может переопределять виртуальный метод");
@@ -305,13 +393,6 @@ public final class Parser {
             } else throw error(current(), "Внутри класса ожидается свойство, поле, создать или функция");
             separators();
         }
-        expect("}");
-        Ast.Klass result = new Ast.Klass(keyword, binaryName, fields, methods, constructor,
-                parent, implemented, iface, abstractType, finalType);
-        result.typeParameters=typeParameters;
-        result.typeBounds=bounds;
-        result.nestedTypes.addAll(nested);
-        return result;
     }
 
     private Ast.Function function(Token keyword) {
@@ -398,9 +479,10 @@ public final class Parser {
 
     private void expectGenericClose() {
         if(match(">"))return;
-        if(peek(">=")) {
+        if(peek(">=") || peek(">>") || peek(">>>") || peek(">>=") || peek(">>>=")) {
             Token combined=consume();
-            tokens.add(index,new Token(Kind.SYMBOL,"=",combined.startByte()+1,combined.endByte(),
+            String remainder=combined.text().substring(1);
+            tokens.add(index,new Token(Kind.SYMBOL,remainder,combined.startByte()+1,combined.endByte(),
                     combined.line(),combined.column()+1,combined.endLine(),combined.endColumn()));
             return;
         }
@@ -450,13 +532,20 @@ public final class Parser {
             endStatement();
             return new Ast.SuperCall(call,args);
         }
+        if (peek("это") && checkNext("(")) {
+            consume();
+            Token call = previous();
+            List<Ast.Argument> args = arguments();
+            endStatement();
+            return new Ast.ThisCall(call, args);
+        }
         if (match("вернуть")) {
             Token token = previous();
             Ast.Expr value = peek(";") || peek("}") || peekKind(Kind.NEWLINE) || atEnd() ? null : expression(0);
             endStatement();
             return new Ast.Return(token, value);
         }
-        if (peek("функция") || peek("класс")) throw error(current(), "Объявления функций и классов здесь недопустимы");
+        if (peek("функция") || peek("класс") || peek("перечисление")) throw error(current(), "Объявления функций, классов и перечислений здесь недопустимы");
         if (peek("пусть") || peek("перем")) {
             Token decl = consume();
             Token name = expectKind(Kind.WORD);
@@ -490,6 +579,9 @@ public final class Parser {
                 } else elseBlock = block();
             }
             return new Ast.If(token, condition, thenBlock, elseBlock);
+        }
+        if (match("выбор")) {
+            return whenStmt(previous());
         }
         if (match("пока")) {
             Token token = previous();
@@ -573,22 +665,154 @@ public final class Parser {
         if (peekKind(Kind.WORD) || peek("новый")) {
             Token token = current();
             Ast.Expr target = expression(0);
-            if (List.of("=", "+=", "-=", "*=", "/=").contains(current().text())) {
+            if (List.of("=", "+=", "-=", "*=", "/=", "|=", "&=", "^=", "<<=", ">>=", ">>>=").contains(current().text())) {
                 String operator = consume().text();
                 Ast.Expr value = expression(0);
                 endStatement();
                 if (target instanceof Ast.Name name) return new Ast.Assign(token, name.name, operator, value);
                 if (target instanceof Ast.Member member) return new Ast.MemberAssign(token, member, operator, value);
-                if(target instanceof Ast.MethodCall call && call.indexSyntax && operator.equals("="))
-                    return new Ast.IndexAssign(token,call.object,call.arguments.getFirst().value(),value);
-                throw error(token, "Левая сторона присваивания должна быть переменной, полем или индексом (только =)");
+                if(target instanceof Ast.MethodCall call && call.indexSyntax)
+                    return new Ast.IndexAssign(token,call.object,call.arguments.getFirst().value(),operator,value);
+                throw error(token, "Левая сторона присваивания должна быть переменной, полем или индексом");
             }
-            if (target instanceof Ast.Call || target instanceof Ast.MethodCall) {
+            if (target instanceof Ast.Call || target instanceof Ast.MethodCall || target instanceof Ast.NewObject || target instanceof Ast.AnonymousClass) {
                 endStatement();
                 return new Ast.ExpressionStmt(token, target);
             }
         }
         throw new DiagnosticException("ИРК-РЕАЛ-0001", file, current().startByte(), current().endByte(), current().line(), current().column(), current().endLine(), current().endColumn(), "Конструкция пока не реализована: " + current().text());
+    }
+
+    private Ast.WhenStmt whenStmt(Token keyword) {
+        skipNewlines();
+        Ast.Expr subject = peek("{") ? null : expression(0);
+        skipNewlines();
+        expect("{");
+        separators();
+        List<Ast.WhenCase> cases = new ArrayList<>();
+        while (!peek("}") && !atEnd()) {
+            cases.add(whenCase(false));
+            separators();
+        }
+        expect("}");
+        return new Ast.WhenStmt(keyword, subject, cases);
+    }
+
+    private Ast.WhenExpr whenExpr(Token keyword) {
+        skipNewlines();
+        Ast.Expr subject = peek("{") ? null : expression(0);
+        skipNewlines();
+        expect("{");
+        separators();
+        List<Ast.WhenCase> cases = new ArrayList<>();
+        while (!peek("}") && !atEnd()) {
+            cases.add(whenCase(true));
+            separators();
+        }
+        expect("}");
+        return new Ast.WhenExpr(keyword, subject, cases);
+    }
+
+    private Ast.WhenCase whenCase(boolean asExpression) {
+        Token caseToken = current();
+        boolean isElse = false;
+        List<Ast.WhenPattern> patterns = new ArrayList<>();
+        if (match("иначе")) {
+            isElse = true;
+        } else {
+            do {
+                skipNewlines();
+                if (match("является")) {
+                    Token pt = previous();
+                    patterns.add(new Ast.WhenPattern(pt, parseType()));
+                } else {
+                    Ast.Expr patExpr = expression(0);
+                    patterns.add(new Ast.WhenPattern(patExpr.token, patExpr));
+                }
+                skipNewlines();
+            } while (match(","));
+        }
+        skipNewlines();
+        if (!match("->") && !match("=>"))
+            throw error(current(), "Ожидалась стрелка '->' или '=>' в ветке выбор");
+        skipNewlines();
+        if (!asExpression) {
+            Ast.Block body = peek("{") ? block() : new Ast.Block(List.of(statement()));
+            return new Ast.WhenCase(caseToken, patterns, isElse, body, null);
+        }
+        if (peek("{")) {
+            expect("{");
+            separators();
+            List<Ast.Stmt> prefixStmts = new ArrayList<>();
+            Ast.Expr trailing = null;
+            while (!peek("}") && !atEnd()) {
+                if (peek("пусть") || peek("перем") || peek("если") || peek("пока") || peek("для")
+                        || peek("вернуть") || peek("выбросить") || peek("попробовать")
+                        || peek("использовать") || peek("прервать") || peek("продолжить")
+                        || peek("{") || (peek("вывести") && checkNext("("))
+                        || (peek("родитель") && checkNext("(")) || (peek("это") && checkNext("("))) {
+                    prefixStmts.add(statement());
+                    separators();
+                    continue;
+                }
+                Token exprTok = current();
+                Ast.Expr expr = expression(0);
+                if (List.of("=", "+=", "-=", "*=", "/=", "|=", "&=", "^=", "<<=", ">>=", ">>>=").contains(current().text())) {
+                    String operator = consume().text();
+                    Ast.Expr rhs = expression(0);
+                    endStatement();
+                    if (expr instanceof Ast.Name name) prefixStmts.add(new Ast.Assign(exprTok, name.name, operator, rhs));
+                    else if (expr instanceof Ast.Member member) prefixStmts.add(new Ast.MemberAssign(exprTok, member, operator, rhs));
+                    else if (expr instanceof Ast.MethodCall call && call.indexSyntax)
+                        prefixStmts.add(new Ast.IndexAssign(exprTok, call.object, call.arguments.getFirst().value(), operator, rhs));
+                    else throw error(exprTok, "Левая сторона присваивания должна быть переменной, полем или индексом");
+                    separators();
+                    continue;
+                }
+                separators();
+                if (peek("}")) {
+                    trailing = expr;
+                    break;
+                }
+                if (expr instanceof Ast.Call || expr instanceof Ast.MethodCall || expr instanceof Ast.NewObject || expr instanceof Ast.AnonymousClass) {
+                    prefixStmts.add(new Ast.ExpressionStmt(exprTok, expr));
+                } else {
+                    throw error(exprTok, "Ожидался оператор или финальное выражение блока выбор");
+                }
+            }
+            expect("}");
+            Ast.Block prefixBlock = prefixStmts.isEmpty() ? null : new Ast.Block(prefixStmts);
+            return new Ast.WhenCase(caseToken, patterns, isElse, prefixBlock, trailing);
+        }
+        if (peek("выбросить") || peek("вернуть")) {
+            return new Ast.WhenCase(caseToken, patterns, isElse, new Ast.Block(List.of(statement())), null);
+        }
+        Ast.Expr value = expression(0);
+        endStatement();
+        return new Ast.WhenCase(caseToken, patterns, isElse, null, value);
+    }
+
+    private Ast.AnonymousClass anonymousClass(Token newToken, String superTypeName, List<Ast.Argument> args) {
+        String binaryName = (enclosingPrefix.isEmpty() ? "" : enclosingPrefix) + "$Anon$" + (++anonymousCounter);
+        expect("{");
+        separators();
+        List<Ast.Field> fields = new ArrayList<>();
+        List<Ast.Function> methods = new ArrayList<>();
+        List<Ast.Klass> nested = new ArrayList<>();
+        List<Ast.Function> constructors = new ArrayList<>();
+        String previousPrefix = enclosingPrefix;
+        enclosingPrefix = binaryName + "$";
+        try {
+            parseClassMembers(binaryName, false, false, true, fields, methods, nested, constructors);
+        } finally {
+            enclosingPrefix = previousPrefix;
+        }
+        expect("}");
+        Ast.Klass synth = new Ast.Klass(newToken, binaryName, fields, methods, List.of(),
+                null, List.of(), false, false, true);
+        synth.anonymousType = true;
+        synth.publicAccess = true;
+        return new Ast.AnonymousClass(newToken, superTypeName, args, synth);
     }
 
     private Ast.Block parseElseTail() {
@@ -635,8 +859,21 @@ public final class Parser {
         skipNewlines();
         Ast.Expr left = postfix(prefix());
         while (true) {
+            if (minPrec <= 11 && peek("как")) {
+                Token token = consume();
+                boolean safe = match("?");
+                String targetType = parseType();
+                left = new Ast.TypeCast(token, left, targetType, safe);
+                continue;
+            }
+            if (minPrec <= 7 && peek("является")) {
+                Token token = consume();
+                String targetType = parseType();
+                left = new Ast.TypeTest(token, left, targetType);
+                continue;
+            }
             String op = current().text();
-            Integer prec = current().kind() == Kind.STRING || current().kind() == Kind.FSTRING || current().kind() == Kind.NUMBER ? null : PRECEDENCE.get(op);
+            Integer prec = current().kind() == Kind.STRING || current().kind() == Kind.FSTRING || current().kind() == Kind.NUMBER || current().kind() == Kind.CHAR ? null : PRECEDENCE.get(op);
             if (prec == null || prec < minPrec) break;
             Token token = consume();
             Ast.Expr right = expression(prec + (op.equals("??") ? 0 : 1));
@@ -697,8 +934,12 @@ public final class Parser {
 
     private Ast.Expr prefix() {
         Token token = current();
-        if (match("-") || match("+") || match("!") || match("не")) {
-            return new Ast.Unary(token, token.text(), expression(7));
+        if (match("-") || match("+") || match("!") || match("не") || match("~")) {
+            return new Ast.Unary(token, token.text(), expression(12));
+        }
+        if (match("::")) {
+            Token member = expectKind(Kind.WORD);
+            return new Ast.MethodRef(token, null, member.text(), false);
         }
         if (peek("(") && isLambdaStart()) {
             consume();
@@ -734,6 +975,7 @@ public final class Parser {
                 Object number;
                 if (text.startsWith("0x") || text.startsWith("0X")) number = new BigInteger(text.substring(2), 16);
                 else if (text.startsWith("0b") || text.startsWith("0B")) number = new BigInteger(text.substring(2), 2);
+                else if (text.endsWith("f") || text.endsWith("F")) number = Float.parseFloat(text.substring(0, text.length() - 1));
                 else if (text.contains(".") || text.contains("e") || text.contains("E")) number = Double.parseDouble(text);
                 else number = new BigInteger(text);
                 return new Ast.Literal(token, number);
@@ -741,6 +983,7 @@ public final class Parser {
                 throw error(token, "Некорректный числовой литерал");
             }
         }
+        if (peekKind(Kind.CHAR)) { consume(); return new Ast.Literal(token, token.text().charAt(0)); }
         if (peekKind(Kind.STRING)) { consume(); return new Ast.Literal(token, token.text()); }
         if (peekKind(Kind.FSTRING)) { consume(); return interpolated(token); }
         if (match("истина")) return new Ast.Literal(token, true);
@@ -760,9 +1003,35 @@ public final class Parser {
             expect("]");
             return new Ast.ListLiteral(token,items);
         }
+        if (match("выбор")) {
+            return whenExpr(token);
+        }
         if (match("новый")) {
             String name = parseType();
+            if (peek("[")) {
+                Token lbr = consume();
+                skipNewlines();
+                Ast.Expr size = expression(0);
+                skipNewlines();
+                expect("]");
+                return new Ast.NewObject(token, name + "[]", List.of(new Ast.Argument(lbr, null, size)));
+            }
+            if (peek("(")) {
+                List<Ast.Argument> args = arguments();
+                if (peek("{")) return anonymousClass(token, name, args);
+                return new Ast.NewObject(token, name, args);
+            }
+            if (peek("{")) return anonymousClass(token, name, List.of());
             return new Ast.NewObject(token, name, arguments());
+        }
+        if (peekKind(Kind.WORD) && (checkNext("=>") || checkNext("->"))
+                && !List.of("истина", "ложь", "пусто", "новый", "выбор").contains(token.text())) {
+            Token param = consume();
+            consume();
+            skipNewlines();
+            List<Ast.Parameter> params = List.of(new Ast.Parameter(param, param.text(), null, null));
+            if (peek("{")) return new Ast.Lambda(param, params, null, block());
+            return new Ast.Lambda(param, params, expression(0), null);
         }
         if (peekKind(Kind.WORD)) {
             consume();
@@ -794,9 +1063,49 @@ public final class Parser {
         return arguments;
     }
 
+    private String dottedName(Ast.Expr expr) {
+        if (expr instanceof Ast.Name n) return n.name;
+        if (expr instanceof Ast.Member m && !m.safe) {
+            String prefix = dottedName(m.object);
+            return prefix == null ? null : prefix + "." + m.name;
+        }
+        return null;
+    }
+
     private Ast.Expr postfix(Ast.Expr receiver) {
-        while (peek(".") || peek("?.") || peek("[")) {
+        while (peek(".") || peek("?.") || peek("[") || peek("::")) {
+            if (match("::")) {
+                Token colonToken = previous();
+                Token member = expectKind(Kind.WORD);
+                boolean isCtor = member.text().equals("новый") || member.text().equals("new");
+                receiver = new Ast.MethodRef(colonToken, receiver, member.text(), isCtor);
+                continue;
+            }
             if (peek("[")) {
+                if (checkNext("]")) {
+                    String baseType = dottedName(receiver);
+                    if (baseType != null) {
+                        StringBuilder arrayType = new StringBuilder(baseType);
+                        while (peek("[") && checkNext("]")) {
+                            consume();
+                            expect("]");
+                            arrayType.append("[]");
+                        }
+                        if (match("::")) {
+                            Token colonToken = previous();
+                            Token member = expectKind(Kind.WORD);
+                            boolean isCtor = member.text().equals("новый") || member.text().equals("new");
+                            receiver = new Ast.MethodRef(colonToken, new Ast.Name(receiver.token, arrayType.toString()), member.text(), isCtor);
+                            continue;
+                        }
+                        expect(".");
+                        Token clsToken = expectKind(Kind.WORD);
+                        if (!clsToken.text().equals("class") && !clsToken.text().equals("класс"))
+                            throw error(clsToken, "После '[]' ожидается '.class'");
+                        receiver = new Ast.ClassLiteral(clsToken, arrayType.toString());
+                        continue;
+                    }
+                }
                 Token bracket=consume();
                 Ast.Expr index=expression(0);
                 skipNewlines();
@@ -844,7 +1153,7 @@ public final class Parser {
     private Token previous() { return tokens.get(index - 1); }
     private Token consume() { return tokens.get(index++); }
     private boolean atEnd() { return current().kind() == Kind.EOF; }
-    private boolean peek(String text) { return current().kind() != Kind.STRING && current().kind() != Kind.FSTRING && current().kind() != Kind.NUMBER && current().text().equals(text); }
+    private boolean peek(String text) { return current().kind() != Kind.STRING && current().kind() != Kind.FSTRING && current().kind() != Kind.NUMBER && current().kind() != Kind.CHAR && current().text().equals(text); }
     private boolean peekKind(Kind kind) { return current().kind() == kind; }
     private boolean checkNext(String text) { return next().text().equals(text); }
     private boolean match(String text) { if (peek(text)) { consume(); return true; } return false; }

@@ -1,735 +1,1011 @@
 package irkut.backend;
 
 import irkut.semantic.SemanticAnalyzer;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.TypeKind;
+import java.lang.classfile.attribute.InnerClassInfo;
+import java.lang.classfile.attribute.InnerClassesAttribute;
+import java.lang.classfile.attribute.NestHostAttribute;
+import java.lang.classfile.attribute.NestMembersAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleParameterAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleParameterAnnotationsAttribute;
+import java.lang.classfile.attribute.SignatureAttribute;
+import java.lang.classfile.attribute.SourceFileAttribute;
+import java.lang.classfile.instruction.SwitchCase;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.DynamicConstantDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.Optional;
 
+/**
+ * Генератор JVM байткода поверх стандартного JDK 27 Class-File API (java.lang.classfile, JEP 484).
+ * Обеспечивает автоматический расчёт StackMapTable, генерацию LineNumberTable и LocalVariableTable,
+ * tableswitch/lookupswitch, StringConcatFactory.makeConcatWithConstants, ConstantDynamic (condy)
+ * и метаданных @IrkutMetadata.
+ */
 public final class ClassFile {
-    private final Pool pool = new Pool();
-    private final List<int[]> bootstraps = new ArrayList<>();
-    private final Map<String,Integer> concatSites = new HashMap<>();
+    private boolean condyConstants = true;
+    public void setCondyConstants(boolean enabled) { condyConstants = enabled; }
+    private static final DirectMethodHandleDesc BSM_LAMBDA_METAFACTORY = MethodHandleDesc.ofMethod(
+        DirectMethodHandleDesc.Kind.STATIC,
+        ClassDesc.of("java.lang.invoke.LambdaMetafactory"),
+        "metafactory",
+        MethodTypeDesc.ofDescriptor(
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+            + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"
+        )
+    );
+    private static final DirectMethodHandleDesc BSM_STRING_CONCAT_WITH_CONSTANTS = MethodHandleDesc.ofMethod(
+        DirectMethodHandleDesc.Kind.STATIC,
+        ClassDesc.of("java.lang.invoke.StringConcatFactory"),
+        "makeConcatWithConstants",
+        MethodTypeDesc.ofDescriptor(
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+            + "Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+        )
+    );
 
-    public int lambdaCallSite(String owner, String implName, String implDescriptor, String capturedDescriptor) {
-        return lambdaCallSite(owner,implName,implDescriptor,capturedDescriptor,
-                "java/util/function/IntUnaryOperator","applyAsInt","(I)I");
-    }
-    public int lambdaCallSite(String owner,String implName,String implDescriptor,String capturedDescriptor,
-                              String samInterface,String samMethod,String samDescriptor) {
-        String bootstrapDescriptor = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"
-                + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;"
-                + "Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
-        int factory = pool.methodHandle(6, "java/lang/invoke/LambdaMetafactory", "metafactory", bootstrapDescriptor);
-        int sam = pool.methodType(samDescriptor);
-        int implementation = pool.methodHandle(6, owner, implName, implDescriptor);
-        int instantiated = pool.methodType(samDescriptor);
-        int index = bootstraps.size();
-        bootstraps.add(new int[]{factory, sam, implementation, instantiated});
-        return pool.invokeDynamic(index, samMethod, "(" + capturedDescriptor
-                + ")L"+samInterface+";");
+    private final Map<String, ClassHierarchyResolver.ClassHierarchyInfo> knownHierarchy = new HashMap<>();
+    private java.util.function.BiFunction<SemanticAnalyzer.Type, String, String> localDescriptorResolver;
+
+    public void setLocalDescriptorResolver(java.util.function.BiFunction<SemanticAnalyzer.Type, String, String> resolver) {
+        this.localDescriptorResolver = resolver;
     }
 
-    /** JVM StringConcatFactory call site, zero bootstrap constants. */
-    public int concatCallSite(String argumentsDescriptor) {
-        Integer existing=concatSites.get(argumentsDescriptor);
-        if(existing!=null)return existing;
-        String factoryDesc="(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"
-                + "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
-        int factory=pool.methodHandle(6,"java/lang/invoke/StringConcatFactory","makeConcat",factoryDesc);
-        int index=bootstraps.size();
-        bootstraps.add(new int[]{factory});
-        int site=pool.invokeDynamic(index,"makeConcat","("+argumentsDescriptor+")Ljava/lang/String;");
-        concatSites.put(argumentsDescriptor,site);
-        return site;
-    }
-    private void writeBootstrapMethods(DataOutputStream out,int bootstrapName) throws IOException {
-        out.writeShort(bootstrapName);
-        int length=2;
-        for(int[] bootstrap:bootstraps)length+=4+2*(bootstrap.length-1);
-        out.writeInt(length);
-        out.writeShort(bootstraps.size());
-        for(int[] bootstrap:bootstraps) {
-            out.writeShort(bootstrap[0]);
-            out.writeShort(bootstrap.length-1);
-            for(int i=1;i<bootstrap.length;i++)out.writeShort(bootstrap[i]);
+    private ClassLoader externalLoader = ClassFile.class.getClassLoader();
+
+    public void setExternalLoader(ClassLoader loader) {
+        if (loader != null) {
+            this.externalLoader = loader;
         }
     }
 
-    public static final class Pool {
-        private final List<byte[]> entries = new ArrayList<>();
-        private final Map<String, Integer> indexes = new HashMap<>();
-        private Pool() { entries.add(null); }
-        private int entry(String key, int slots, EntryWriter writer) {
-            Integer old = indexes.get(key);
-            if (old != null) return old;
-            byte[] bytes = write(writer);
-            int id = entries.size();
-            entries.add(bytes);
-            if (slots == 2) entries.add(null);
-            indexes.put(key, id);
-            return id;
-        }
-        public int utf8(String value) { return entry("U" + value, 1, out -> { out.writeByte(1); out.writeUTF(value); }); }
-        public int clazz(String name) {
-            int str = utf8(name);
-            return entry("C" + name, 1, out -> { out.writeByte(7); out.writeShort(str); });
-        }
-        public int string(String value) {
-            int str = utf8(value);
-            return entry("S" + value, 1, out -> { out.writeByte(8); out.writeShort(str); });
-        }
-        public int integer(int value) { return entry("I" + value, 1, out -> { out.writeByte(3); out.writeInt(value); }); }
-        public int longValue(long value) { return entry("J" + value, 2, out -> { out.writeByte(5); out.writeLong(value); }); }
-        public int floatValue(float value) { return entry("F" + Float.floatToRawIntBits(value), 1, out -> { out.writeByte(4); out.writeFloat(value); }); }
-        public int doubleValue(double value) { return entry("D" + Double.doubleToRawLongBits(value), 2, out -> { out.writeByte(6); out.writeDouble(value); }); }
-        public int nameType(String name, String descriptor) {
-            int n = utf8(name), d = utf8(descriptor);
-            return entry("N" + name + ":" + descriptor, 1, out -> { out.writeByte(12); out.writeShort(n); out.writeShort(d); });
-        }
-        public int method(String owner, String name, String descriptor) {
-            int c = clazz(owner), nt = nameType(name, descriptor);
-            return entry("M" + owner + "." + name + descriptor, 1, out -> { out.writeByte(10); out.writeShort(c); out.writeShort(nt); });
-        }
-        public int interfaceMethod(String owner, String name, String descriptor) {
-            int c = clazz(owner), nt = nameType(name, descriptor);
-            return entry("IM" + owner + "." + name + descriptor, 1,
-                    out -> { out.writeByte(11); out.writeShort(c); out.writeShort(nt); });
-        }
-        public int methodType(String descriptor) {
-            int d = utf8(descriptor);
-            return entry("MT" + descriptor, 1, out -> { out.writeByte(16); out.writeShort(d); });
-        }
-        public int methodHandle(int kind, String owner, String name, String descriptor) {
-            int target = method(owner, name, descriptor);
-            return entry("MH" + kind + ":" + owner + "." + name + descriptor, 1,
-                    out -> { out.writeByte(15); out.writeByte(kind); out.writeShort(target); });
-        }
-        public int invokeDynamic(int index, String name, String descriptor) {
-            int nt = nameType(name, descriptor);
-            return entry("INDY" + index + ":" + name + descriptor, 1,
-                    out -> { out.writeByte(18); out.writeShort(index); out.writeShort(nt); });
-        }
-        public int field(String owner, String name, String descriptor) {
-            int c = clazz(owner), nt = nameType(name, descriptor);
-            return entry("F" + owner + "." + name + descriptor, 1, out -> { out.writeByte(9); out.writeShort(c); out.writeShort(nt); });
-        }
-        private void output(DataOutputStream out) throws IOException {
-            out.writeShort(entries.size());
-            for (int i = 1; i < entries.size(); i++) if (entries.get(i) != null) out.write(entries.get(i));
+    public void registerClassHierarchy(String internalName, String superInternalName, boolean isInterface) {
+        if (internalName == null) return;
+        ClassDesc cd = toClassDesc(internalName);
+        if (isInterface) {
+            knownHierarchy.put(cd.descriptorString(), ClassHierarchyResolver.ClassHierarchyInfo.ofInterface());
+        } else {
+            ClassDesc superCd = toClassDesc(superInternalName == null ? "java/lang/Object" : superInternalName);
+            knownHierarchy.put(cd.descriptorString(), ClassHierarchyResolver.ClassHierarchyInfo.ofClass(superCd));
         }
     }
 
-    private interface EntryWriter { void write(DataOutputStream out) throws IOException; }
-    private static byte[] write(EntryWriter writer) {
-        try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(bytes);
-            writer.write(out);
-            out.flush();
-            return bytes.toByteArray();
-        } catch (IOException exception) {
-            throw new IllegalStateException(exception);
-        }
+    private java.lang.classfile.ClassFile classFileEngine() {
+        ClassHierarchyResolver custom = classDesc -> knownHierarchy.get(classDesc.descriptorString());
+        ClassHierarchyResolver loaderResolver = ClassHierarchyResolver.ofResourceParsing(externalLoader);
+        ClassHierarchyResolver combined = custom.orElse(ClassHierarchyResolver.defaultResolver()).orElse(loaderResolver);
+        return java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(combined)
+        );
     }
 
     public static final class Label {
-        private int at = -1;
-        private List<Integer> stack = List.of();
+        int index = -1;
     }
-    private record Patch(int pos, Label target, boolean wide) {}
-    private record ExceptionHandler(Label start,Label end,Label handler,int classIndex) {}
+
+    public record ClassRefValue(String descriptor) {}
+    public record EnumRefValue(String enumDescriptor, String constantName) {}
+
+    public record IrkutMetadataDef(
+        int schemaVersion,
+        String compilerVersion,
+        String module,
+        boolean moduleInternal,
+        String nullability,
+        String properties,
+        String defaultParameters,
+        String layout
+    ) {
+        public static final int CURRENT_SCHEMA_VERSION = 1;
+        public IrkutMetadataDef(
+            String compilerVersion,
+            String module,
+            boolean moduleInternal,
+            String nullability,
+            String properties,
+            String defaultParameters,
+            String layout
+        ) {
+            this(CURRENT_SCHEMA_VERSION, compilerVersion, module, moduleInternal, nullability, properties, defaultParameters, layout);
+        }
+        public static IrkutMetadataDef empty(String module) {
+            return new IrkutMetadataDef(CURRENT_SCHEMA_VERSION, "2.0.0", module == null ? "" : module, false, "", "", "", "auto");
+        }
+    }
+
+    public record LocalVarDef(String name, String descriptor, int slot, Label start, Label end) {}
+
+    private sealed interface Op permits
+        SimpleOp, IntOp, LongOp, FloatOp, DoubleOp, StringOp, ClassConstOp,
+        CondyOp, LocalOp, IincOp, FieldOp, InvokeOp, InvokeInterfaceOp,
+        LambdaOp, ConcatOp, TypeOp, NewArrayOp, BranchOp,
+        TableSwitchOp, LookupSwitchOp, MarkLabelOp, LineOp {}
+
+    private record SimpleOp(int opcode) implements Op {}
+    private record IntOp(int value) implements Op {}
+    private record LongOp(long value) implements Op {}
+    private record FloatOp(float value) implements Op {}
+    private record DoubleOp(double value) implements Op {}
+    private record StringOp(String value) implements Op {}
+    private record ClassConstOp(String internalName) implements Op {}
+    private record CondyOp(String bsmOwner, String bsmName, String bsmDescriptor, String constName, String constDescriptor, List<ConstantDesc> bsmArgs) implements Op {}
+    private record LocalOp(int opcode, int slot) implements Op {}
+    private record IincOp(int slot, int delta) implements Op {}
+    private record FieldOp(int opcode, String owner, String name, String descriptor) implements Op {}
+    private record InvokeOp(int opcode, String owner, String name, String descriptor, boolean isInterface) implements Op {}
+    private record InvokeInterfaceOp(String owner, String name, String descriptor) implements Op {}
+    private record LambdaOp(String owner, String implName, String implDesc, String captures,
+                            String samInterface, String samMethod, String samDescriptor, String instantiatedDescriptor) implements Op {}
+    private record ConcatOp(String recipe, String argumentDescriptor) implements Op {}
+    private record TypeOp(int opcode, String internalName) implements Op {}
+    private record NewArrayOp(int atype) implements Op {}
+    private record BranchOp(int opcode, Label target) implements Op {}
+    private record TableSwitchOp(int low, int high, Label defaultTarget, Map<Integer, Label> cases) implements Op {}
+    private record LookupSwitchOp(Label defaultTarget, Map<Integer, Label> cases) implements Op {}
+    private record MarkLabelOp(Label label) implements Op {}
+    private record LineOp(int line) implements Op {}
+    private record HandlerOp(Label start, Label end, Label handler, String catchType) {}
 
     public final class Code {
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private final List<Patch> patches = new ArrayList<>();
-        private final List<ExceptionHandler> handlers=new ArrayList<>();
-        private final List<Label> labels = new ArrayList<>();
+        public boolean condyConstants() { return condyConstants; }
+        private final List<Op> ops = new ArrayList<>();
+        private final List<HandlerOp> handlers = new ArrayList<>();
+        private final List<LocalVarDef> localVarDefs = new ArrayList<>();
         private final List<SemanticAnalyzer.Symbol> locals;
         private final int maxLocals;
         private final boolean mainEntry;
-        private int initializedThisAt;
-        public void constructorInitialized() { initializedThisAt=pc(); }
+        private int lastLine = -1;
+        private boolean explicitLocalScopes;
+        public void useExplicitLocalScopes() { explicitLocalScopes=true; }
+
+        public void addLocalVariable(String name, String descriptor, int slot, Label start, Label end) {
+            if (name != null && descriptor != null && start != null && end != null && !"V".equals(descriptor)) {
+                localVarDefs.add(new LocalVarDef(name, descriptor, slot, start, end));
+            }
+        }
 
         public Code(List<SemanticAnalyzer.Symbol> locals, int maxLocals, boolean mainEntry) {
-            this.locals = locals;
+            this.locals = locals == null ? List.of() : List.copyOf(locals);
             this.maxLocals = maxLocals;
             this.mainEntry = mainEntry;
         }
-        public int pc() { return bytes.size(); }
-        public void op(int opcode) { bytes.write(opcode); }
-        public void u1(int v) { bytes.write(v & 255); }
-        public void u2(int v) { u1(v >>> 8); u1(v); }
+
+        public void constructorInitialized() {}
+        public List<Integer> setStackBase(List<Integer> base) { return List.of(); }
+        public List<Integer> pushStackBase(List<Integer> extra) { return List.of(); }
+
+        public int pc() { return ops.size(); }
+
+        public void line(int lineNumber) {
+            if (lineNumber > 0 && lineNumber != lastLine) {
+                lastLine = lineNumber;
+                ops.add(new LineOp(lineNumber));
+            }
+        }
+
+        public void op(int opcode) { ops.add(new SimpleOp(opcode)); }
+        public void u1(int v) {
+            if (!ops.isEmpty() && ops.getLast() instanceof SimpleOp(int op) && op == 188) {
+                ops.set(ops.size() - 1, new NewArrayOp(v));
+            }
+        }
+        public void u2(int v) {}
+
         public void invoke(int opcode, String owner, String name, String desc) {
-            op(opcode); u2(pool.method(owner, name, desc));
+            ops.add(new InvokeOp(opcode, owner, name, desc, false));
         }
-        public void invokeStaticInterface(String owner,String name,String desc) {
-            op(184);u2(pool.interfaceMethod(owner,name,desc));
+
+        public void invokeStaticInterface(String owner, String name, String desc) {
+            ops.add(new InvokeOp(184, owner, name, desc, true));
         }
+
         public void invokeInterface(String owner, String name, String desc, int count) {
-            op(185); u2(pool.interfaceMethod(owner, name, desc)); u1(count); u1(0);
+            ops.add(new InvokeInterfaceOp(owner, name, desc));
         }
-        public void invokeLambda(String owner,String implName,String implDesc,String captures,
-                                 String samInterface,String samMethod,String samDescriptor) {
-            op(186);u2(lambdaCallSite(owner,implName,implDesc,captures,samInterface,samMethod,samDescriptor));u2(0);
+
+        public void invokeLambda(String owner, String implName, String implDesc, String captures,
+                                 String samInterface, String samMethod, String samDescriptor) {
+            invokeLambda(owner, implName, implDesc, captures, samInterface, samMethod, samDescriptor, samDescriptor);
         }
+
+        public void invokeLambda(String owner, String implName, String implDesc, String captures,
+                                 String samInterface, String samMethod, String samDescriptor, String instantiatedDescriptor) {
+            ops.add(new LambdaOp(owner, implName, implDesc, captures, samInterface, samMethod, samDescriptor, instantiatedDescriptor));
+        }
+
         public void invokeLambda(String owner, String implName, String implDesc, String captures) {
-            op(186); u2(lambdaCallSite(owner, implName, implDesc, captures)); u2(0);
+            invokeLambda(owner, implName, implDesc, captures, "java/util/function/IntUnaryOperator", "applyAsInt", "(I)I", "(I)I");
         }
+
         public void invokeConcat(String argumentDescriptor) {
-            op(186);u2(concatCallSite(argumentDescriptor));u2(0);
+            int count = countDescriptorArgs(argumentDescriptor);
+            String recipe = "\u0001".repeat(count);
+            ops.add(new ConcatOp(recipe, argumentDescriptor));
         }
+
+        public void invokeConcatWithConstants(String recipe, String argumentDescriptor) {
+            ops.add(new ConcatOp(recipe, argumentDescriptor));
+        }
+
+        public void loadConstantDynamic(String bsmOwner, String bsmName, String bsmDescriptor,
+                                        String constName, String constDescriptor, ConstantDesc... args) {
+            ops.add(new CondyOp(bsmOwner, bsmName, bsmDescriptor, constName, constDescriptor, List.of(args)));
+        }
+
         public void field(int opcode, String owner, String name, String desc) {
-            op(opcode); u2(pool.field(owner, name, desc));
+            ops.add(new FieldOp(opcode, owner, name, desc));
         }
-        public void classRef(int opcode, String owner) { op(opcode); u2(pool.clazz(owner)); }
+
+        public void classRef(int opcode, String owner) {
+            ops.add(new TypeOp(opcode, owner));
+        }
+
+        public void classConst(String internalName) {
+            ops.add(new ClassConstOp(internalName));
+        }
+
         public Label label() { return new Label(); }
-        public void mark(Label label) { mark(label, List.of()); }
+
+        public void mark(Label label) {
+            ops.add(new MarkLabelOp(label));
+        }
+
         public void mark(Label label, List<Integer> stack) {
-            if (label.at != -1) throw new IllegalStateException("Метка установлена повторно");
-            label.at = pc();
-            label.stack = List.copyOf(stack);
-            labels.add(label);
+            ops.add(new MarkLabelOp(label));
         }
-        public void addHandler(Label start,Label end,Label handler,String catchType) {
-            handlers.add(new ExceptionHandler(start,end,handler,pool.clazz(catchType)));
+
+        public void addHandler(Label start, Label end, Label handler, String catchType) {
+            handlers.add(new HandlerOp(start, end, handler, catchType));
         }
-        public byte[] exceptionTable() {
-            return write(out -> {
-                for(ExceptionHandler item:handlers) {
-                    if(item.start.at<0 || item.end.at<0 || item.handler.at<0)
-                        throw new IllegalStateException("Незавершённый обработчик JVM");
-                    out.writeShort(item.start.at);
-                    out.writeShort(item.end.at);
-                    out.writeShort(item.handler.at);
-                    out.writeShort(item.classIndex);
-                }
-            });
+
+        public void branch(int opcode, Label target) {
+            ops.add(new BranchOp(opcode, target));
         }
-        public int handlerCount() {return handlers.size();}
-        public void branch(int opcode, Label target) { branch(opcode,target,List.of()); }
-        public void branch(int opcode, Label target,List<Integer> remainingStack) {
-            if(opcode==167) {
-                int pos=pc();
-                op(200);u2(0);u2(0);
-                patches.add(new Patch(pos,target,true));
-                return;
-            }
-            int opposite=switch(opcode) {
-                case 153 -> 154;case 154 -> 153;
-                case 155 -> 156;case 156 -> 155;
-                case 157 -> 158;case 158 -> 157;
-                case 159 -> 160;case 160 -> 159;
-                case 161 -> 162;case 162 -> 161;
-                case 163 -> 164;case 164 -> 163;
-                case 165 -> 166;case 166 -> 165;
-                case 198 -> 199;case 199 -> 198;
-                default -> throw new IllegalStateException("Неподдерживаемый переход JVM: "+opcode);
+
+        public void branch(int opcode, Label target, List<Integer> remainingStack) {
+            ops.add(new BranchOp(opcode, target));
+        }
+
+        public void tableSwitch(int low, int high, Label defaultTarget, Map<Integer, Label> cases) {
+            ops.add(new TableSwitchOp(low, high, defaultTarget, new LinkedHashMap<>(cases)));
+        }
+
+        public void lookupSwitch(Label defaultTarget, Map<Integer, Label> cases) {
+            ops.add(new LookupSwitchOp(defaultTarget, new LinkedHashMap<>(cases)));
+        }
+
+        public void number(int value) { ops.add(new IntOp(value)); }
+        public void number(long value) { ops.add(new LongOp(value)); }
+        public void number(float value) { ops.add(new FloatOp(value)); }
+        public void number(double value) { ops.add(new DoubleOp(value)); }
+        public void text(String value) { ops.add(new StringOp(value)); }
+
+        public void load(SemanticAnalyzer.Symbol symbol) {
+            int opcode = switch (symbol.type) {
+                case BYTE, SHORT, CHAR, INT, BOOL -> 21;
+                case LONG -> 22;
+                case FLOAT -> 23;
+                case DOUBLE -> 24;
+                case STRING, FUNCTION, OBJECT, NULL, NBYTE, NSHORT, NCHAR, NINT, NLONG, NFLOAT, NDOUBLE, NBOOL, NSTRING, NOBJECT, NFUNCTION -> 25;
+                case VOID -> throw new IllegalStateException("Нельзя загрузить ничего");
             };
-            op(opposite);u2(8);
-            int widePosition=pc();
-            op(200);u2(0);u2(0);
-            patches.add(new Patch(widePosition,target,true));
-            mark(label(),remainingStack);
+            local(opcode, symbol.slot);
         }
-        public void number(int value) {
-            if (value == -1) op(2);
-            else if (value >= 0 && value <= 5) op(3 + value);
-            else if (value >= -128 && value <= 127) { op(16); u1(value); }
-            else if (value >= -32768 && value <= 32767) { op(17); u2(value); }
-            else { op(19); u2(pool.integer(value)); }
+
+        public void store(SemanticAnalyzer.Symbol symbol) {
+            int opcode = switch (symbol.type) {
+                case BYTE, SHORT, CHAR, INT, BOOL -> 54;
+                case LONG -> 55;
+                case FLOAT -> 56;
+                case DOUBLE -> 57;
+                case STRING, FUNCTION, OBJECT, NULL, NBYTE, NSHORT, NCHAR, NINT, NLONG, NFLOAT, NDOUBLE, NBOOL, NSTRING, NOBJECT, NFUNCTION -> 58;
+                case VOID -> throw new IllegalStateException("Нельзя сохранить ничего");
+            };
+            local(opcode, symbol.slot);
         }
-        public void number(long value) {
-            if (value == 0) op(9);
-            else if (value == 1) op(10);
-            else { op(20); u2(pool.longValue(value)); }
-        }
-        public void number(float value) {
-            if (Float.floatToRawIntBits(value) == Float.floatToRawIntBits(0f)) op(11);
-            else if (value == 1f) op(12);
-            else if (value == 2f) op(13);
-            else { op(19); u2(pool.floatValue(value)); }
-        }
-        public void number(double value) {
-            if (Double.doubleToRawLongBits(value) == Double.doubleToRawLongBits(0.0)) op(14);
-            else if (value == 1.0) op(15);
-            else { op(20); u2(pool.doubleValue(value)); }
-        }
-        public void text(String value) { op(19); u2(pool.string(value)); }
-        public void load(SemanticAnalyzer.Symbol symbol) { local(switch (symbol.type) {
-            case INT, BOOL -> 21;
-            case LONG -> 22;
-            case FLOAT -> 23;
-            case DOUBLE -> 24;
-            case STRING, FUNCTION, OBJECT, NULL, NINT, NLONG, NFLOAT, NDOUBLE, NBOOL, NSTRING, NOBJECT, NFUNCTION -> 25;
-            case VOID -> throw new IllegalStateException("Нельзя загрузить ничего");
-        }, symbol.slot); }
-        public void store(SemanticAnalyzer.Symbol symbol) { local(switch (symbol.type) {
-            case INT, BOOL -> 54;
-            case LONG -> 55;
-            case FLOAT -> 56;
-            case DOUBLE -> 57;
-            case STRING, FUNCTION, OBJECT, NULL, NINT, NLONG, NFLOAT, NDOUBLE, NBOOL, NSTRING, NOBJECT, NFUNCTION -> 58;
-            case VOID -> throw new IllegalStateException("Нельзя сохранить ничего");
-        }, symbol.slot); }
+
         public void incrementLocal(int slot, int delta) {
-            if(slot<=255 && delta>=-128 && delta<=127) {
-                op(132);u1(slot);u1(delta);
-            } else {
-                op(196);op(132);u2(slot);u2(delta);
-            }
+            ops.add(new IincOp(slot, delta));
         }
+
         public void local(int opcode, int slot) {
-            if (slot <= 255) { op(opcode); u1(slot); }
-            else { op(196); op(opcode); u2(slot); }
+            ops.add(new LocalOp(opcode, slot));
         }
 
-        public byte[] finish() {
-            byte[] code = bytes.toByteArray();
-            if(code.length > 65535)throw new IllegalStateException("ИРК-JVM-0011: Код одного JVM-метода превышает 65535 байт");
-            for(Patch patch : patches) {
-                if(patch.target.at < 0)throw new IllegalStateException("Неустановленная метка");
-                int offset = patch.target.at - patch.pos;
-                if(patch.wide) {
-                    code[patch.pos + 1] = (byte)(offset >>> 24);
-                    code[patch.pos + 2] = (byte)(offset >>> 16);
-                    code[patch.pos + 3] = (byte)(offset >>> 8);
-                    code[patch.pos + 4] = (byte)offset;
-                } else {
-                    if(offset < Short.MIN_VALUE || offset > Short.MAX_VALUE)
-                        throw new IllegalStateException("ИРК-JVM-0010: Условный переход превышает 16-битный диапазон; разбейте метод на части");
-                    code[patch.pos + 1] = (byte)(offset >>> 8);
-                    code[patch.pos + 2] = (byte)offset;
-                }
-            }
-            return code;
-        }
-        private byte[] stackMap() {
-            TreeMap<Integer, List<Integer>> frames = new TreeMap<>();
-            for (Label label : labels) if (label.at >= 0) {
-                List<Integer> existing = frames.putIfAbsent(label.at, label.stack);
-                if (existing != null && !existing.equals(label.stack)) throw new IllegalStateException("Конфликт кадров JVM на " + label.at);
-            }
-            return write(out -> {
-                out.writeShort(frames.size());
-                int previous = -1;
-                for (Map.Entry<Integer, List<Integer>> frame : frames.entrySet()) {
-                    out.writeByte(255);
-                    out.writeShort(frame.getKey() - previous - 1);
-                    previous = frame.getKey();
-                    out.writeShort((mainEntry ? 1 : 0) + locals.size());
-                    if (mainEntry) {
-                        out.writeByte(7);
-                        out.writeShort(pool.clazz("[Ljava/lang/String;"));
-                    }
-                    for(int i=0;i<locals.size();i++){
-                        SemanticAnalyzer.Symbol symbol=locals.get(i);
-                        int tag=i==0 && initializedThisAt>0 && frame.getKey()<initializedThisAt
-                                ?6:symbol.mutableCapture?9:typeTag(symbol.type);
-                        verification(out,tag);
-                    }
-                    out.writeShort(frame.getValue().size());
-                    for (int tag : frame.getValue()) verification(out, tag);
-                }
-            });
-        }
-        private int typeTag(SemanticAnalyzer.Type type) {
-            return switch (type) {
-                case INT, BOOL -> 1;
-                case FLOAT -> 2;
-                case DOUBLE -> 3;
-                case LONG -> 4;
-                case STRING, NSTRING -> 7;
-                case FUNCTION, NFUNCTION -> 8;
-                case OBJECT, NOBJECT, NULL, NINT, NLONG, NFLOAT, NDOUBLE, NBOOL -> 9;
-                case VOID -> throw new IllegalStateException("Нельзя иметь локальную переменную ничего");
-            };
-        }
-        private void verification(DataOutputStream out, int tag) throws IOException {
-            out.writeByte(tag == 8 || tag == 9 || tag == 10 ? 7 : tag);
-            if (tag == 7) out.writeShort(pool.clazz("java/lang/String"));
-            if (tag == 8) out.writeShort(pool.clazz("java/util/function/IntUnaryOperator"));
-            if (tag == 9) out.writeShort(pool.clazz("java/lang/Object"));
-            if (tag == 10) out.writeShort(pool.clazz("java/lang/StringBuilder"));
-        }
-    }
+        void emitTo(CodeBuilder cb) {
+            Map<Label, java.lang.classfile.Label> labelMap = new IdentityHashMap<>();
+            java.util.function.Function<Label, java.lang.classfile.Label> resolve =
+                lbl -> labelMap.computeIfAbsent(lbl, k -> cb.newLabel());
 
-    public record MethodDef(String name, String descriptor, Code code,String signature,
-                            List<AnnotationInfo> annotations,List<List<AnnotationInfo>> parameterAnnotations) {
-        public MethodDef(String name,String descriptor,Code code) {this(name,descriptor,code,null,List.of(),List.of());}
-        public MethodDef(String name,String descriptor,Code code,String signature) {
-            this(name,descriptor,code,signature,List.of(),List.of());
-        }
-    }
-    private record EncodedMethod(String name, String descriptor, Code code, byte[] bytes, byte[] frames) {}
+            java.lang.classfile.Label scopeStart = cb.newLabel();
+            java.lang.classfile.Label scopeEnd = cb.newLabel();
+            cb.labelBinding(scopeStart);
 
-    public byte[] create(String internalName, String sourceName, Code main, List<MethodDef> userMethods) {
-        List<EncodedMethod> encoded = new ArrayList<>();
-        if(main!=null)encoded.add(new EncodedMethod("main", "([Ljava/lang/String;)V", main, main.finish(), main.stackMap()));
-        for (MethodDef method : userMethods) {
-            encoded.add(new EncodedMethod(method.name(), method.descriptor(), method.code(),
-                    method.code().finish(), method.code().stackMap()));
-        }
-        int thisClass = pool.clazz(internalName);
-        int superClass = pool.clazz("java/lang/Object");
-        int codeName = pool.utf8("Code");
-        int stackMapName = pool.utf8("StackMapTable");
-        int sourceFileName = pool.utf8("SourceFile");
-        int bootstrapName = bootstraps.isEmpty() ? 0 : pool.utf8("BootstrapMethods");
-        int sourceText = pool.utf8(sourceName);
-        int initName = pool.utf8("<init>");
-        int initDesc = pool.utf8("()V");
-        int objectInit = pool.method("java/lang/Object", "<init>", "()V");
-        boolean signatures=userMethods.stream().anyMatch(m->m.signature()!=null);
-        int signatureName=signatures?pool.utf8("Signature"):0;
-        int offset=main==null?0:1;
-        for (int i=0;i<encoded.size();i++) {
-            EncodedMethod method=encoded.get(i);
-            pool.utf8(method.name());pool.utf8(method.descriptor());
-            if(i>=offset) {
-                MethodDef definition=userMethods.get(i-offset);
-                if(definition.signature()!=null)pool.utf8(definition.signature());
-                prepareAnnotations(definition.annotations());
-                prepareParameterAnnotations(definition.parameterAnnotations());
-            }
-        }
-        byte[] ctor = write(out -> {
-            out.writeByte(42);
-            out.writeByte(183);
-            out.writeShort(objectInit);
-            out.writeByte(177);
-        });
-        return write(out -> {
-            out.writeInt(0xCAFEBABE);
-            out.writeShort(0);
-            out.writeShort(65);
-            pool.output(out);
-            out.writeShort(0x0021);
-            out.writeShort(thisClass);
-            out.writeShort(superClass);
-            out.writeShort(0);
-            out.writeShort(0);
-            out.writeShort(encoded.size() + 1);
-            out.writeShort(0x0001);
-            out.writeShort(initName);
-            out.writeShort(initDesc);
-            out.writeShort(1);
-            emitCodeAttribute(out, codeName, stackMapName, ctor, 1, 1, new byte[0], false);
-            for(int i=0;i<encoded.size();i++) {
-                EncodedMethod method=encoded.get(i);
-                String genericSignature=i<offset?null:userMethods.get(i-offset).signature();
-                out.writeShort(0x0009);
-                out.writeShort(pool.utf8(method.name()));
-                out.writeShort(pool.utf8(method.descriptor()));
-                MethodDef definition=i<offset?null:userMethods.get(i-offset);
-                out.writeShort((genericSignature==null?1:2)+
-                        (definition==null?0:annotationAttributeCount(definition.annotations())+
-                         parameterAnnotationAttributeCount(definition.parameterAnnotations())));
-                emitCodeAttribute(out, codeName, stackMapName,
-                        method.bytes(), 512, method.code().maxLocals, method.frames(), true,
-                        method.code().exceptionTable(),method.code().handlerCount());
-                if(genericSignature!=null) {
-                    out.writeShort(signatureName);out.writeInt(2);out.writeShort(pool.utf8(genericSignature));
-                }
-                if(definition!=null) {
-                    emitAnnotationAttributes(out,definition.annotations());
-                    emitParameterAnnotationAttributes(out,definition.parameterAnnotations());
-                }
-            }
-            out.writeShort(bootstraps.isEmpty() ? 1 : 2);
-            out.writeShort(sourceFileName);
-            out.writeInt(2);
-            out.writeShort(sourceText);
-            if (!bootstraps.isEmpty()) {
-                writeBootstrapMethods(out,bootstrapName);
-            }
-        });
-    }
-
-    public record AnnotationInfo(String descriptor,Map<String,Object> values,boolean visible) {}
-
-    private int annotationAttributeCount(List<AnnotationInfo> annotations) {
-        boolean visible=false,invisible=false;
-        for(AnnotationInfo a:annotations){if(a.visible())visible=true;else invisible=true;}
-        return (visible?1:0)+(invisible?1:0);
-    }
-    private void prepareAnnotations(List<AnnotationInfo> annotations) {
-        for(AnnotationInfo annotation:annotations) {
-            pool.utf8(annotation.descriptor());
-            for(Map.Entry<String,Object> entry:annotation.values().entrySet()) {
-                pool.utf8(entry.getKey());
-                prepareAnnotationValue(entry.getValue());
-            }
-        }
-        if(annotations.stream().anyMatch(AnnotationInfo::visible))pool.utf8("RuntimeVisibleAnnotations");
-        if(annotations.stream().anyMatch(a->!a.visible()))pool.utf8("RuntimeInvisibleAnnotations");
-    }
-    private void prepareAnnotationValue(Object value) {
-        if(value instanceof String str)pool.utf8(str);
-        else if(value instanceof Boolean bool)pool.integer(bool?1:0);
-        else if(value instanceof Byte val)pool.integer(val);
-        else if(value instanceof Short val)pool.integer(val);
-        else if(value instanceof Character val)pool.integer(val);
-        else if(value instanceof Integer val)pool.integer(val);
-        else if(value instanceof Long val)pool.longValue(val);
-        else if(value instanceof Float val)pool.floatValue(val);
-        else if(value instanceof Double val)pool.doubleValue(val);
-        else if(value instanceof Class<?> type)pool.utf8(irkut.interop.JavaInterop.descriptor(type));
-        else if(value instanceof Enum<?> val) {
-            pool.utf8(irkut.interop.JavaInterop.descriptor(val.getDeclaringClass()));pool.utf8(val.name());
-        } else if(value instanceof List<?> vals)for(Object element:vals)prepareAnnotationValue(element);
-        else throw new IllegalStateException("Неподдерживаемое значение JVM-аннотации");
-    }
-    private void emitAnnotationValue(DataOutputStream out,Object value) throws IOException {
-        if(value instanceof List<?> vals) {
-            out.writeByte('[');out.writeShort(vals.size());
-            for(Object element:vals)emitAnnotationValue(out,element);
-        } else if(value instanceof Enum<?> val) {
-            out.writeByte('e');out.writeShort(pool.utf8(irkut.interop.JavaInterop.descriptor(val.getDeclaringClass())));
-            out.writeShort(pool.utf8(val.name()));
-        } else if(value instanceof Class<?> type) {
-            out.writeByte('c');out.writeShort(pool.utf8(irkut.interop.JavaInterop.descriptor(type)));
-        } else if(value instanceof String val){out.writeByte('s');out.writeShort(pool.utf8(val));}
-        else if(value instanceof Boolean val){out.writeByte('Z');out.writeShort(pool.integer(val?1:0));}
-        else if(value instanceof Byte val){out.writeByte('B');out.writeShort(pool.integer(val));}
-        else if(value instanceof Short val){out.writeByte('S');out.writeShort(pool.integer(val));}
-        else if(value instanceof Character val){out.writeByte('C');out.writeShort(pool.integer(val));}
-        else if(value instanceof Integer val){out.writeByte('I');out.writeShort(pool.integer(val));}
-        else if(value instanceof Long val){out.writeByte('J');out.writeShort(pool.longValue(val));}
-        else if(value instanceof Float val){out.writeByte('F');out.writeShort(pool.floatValue(val));}
-        else if(value instanceof Double val){out.writeByte('D');out.writeShort(pool.doubleValue(val));}
-        else throw new IllegalStateException("Недопустимое значение JVM-аннотации");
-    }
-    private void emitAnnotationAttributes(DataOutputStream out,List<AnnotationInfo> annotations) throws IOException {
-        for(boolean visible:new boolean[]{true,false}) {
-            List<AnnotationInfo> selected=annotations.stream().filter(a->a.visible()==visible).toList();
-            if(selected.isEmpty())continue;
-            byte[] data=write(bytes -> {
-                bytes.writeShort(selected.size());
-                for(AnnotationInfo a:selected) {
-                    bytes.writeShort(pool.utf8(a.descriptor()));
-                    bytes.writeShort(a.values().size());
-                    for(Map.Entry<String,Object> entry:a.values().entrySet()) {
-                        bytes.writeShort(pool.utf8(entry.getKey()));
-                        emitAnnotationValue(bytes,entry.getValue());
-                    }
-                }
-            });
-            out.writeShort(pool.utf8(visible?"RuntimeVisibleAnnotations":"RuntimeInvisibleAnnotations"));
-            out.writeInt(data.length);out.write(data);
-        }
-    }
-
-    private int parameterAnnotationAttributeCount(List<List<AnnotationInfo>> parameters) {
-        boolean visible=false,invisible=false;
-        for(List<AnnotationInfo> annotations:parameters)for(AnnotationInfo annotation:annotations) {
-            if(annotation.visible())visible=true;else invisible=true;
-        }
-        return (visible?1:0)+(invisible?1:0);
-    }
-    private void prepareParameterAnnotations(List<List<AnnotationInfo>> parameters) {
-        for(List<AnnotationInfo> annotations:parameters)prepareAnnotations(annotations);
-        if(parameters.stream().flatMap(List::stream).anyMatch(AnnotationInfo::visible))
-            pool.utf8("RuntimeVisibleParameterAnnotations");
-        if(parameters.stream().flatMap(List::stream).anyMatch(a->!a.visible()))
-            pool.utf8("RuntimeInvisibleParameterAnnotations");
-    }
-    private void emitParameterAnnotationAttributes(DataOutputStream out,List<List<AnnotationInfo>> parameters) throws IOException {
-        if(parameters.size()>255)throw new IllegalStateException("Слишком много параметров для JVM-аннотаций");
-        for(boolean visible:new boolean[]{true,false}) {
-            if(parameters.stream().flatMap(List::stream).noneMatch(a->a.visible()==visible))continue;
-            byte[] data=write(bytes->{
-                bytes.writeByte(parameters.size());
-                for(List<AnnotationInfo> anns:parameters) {
-                    List<AnnotationInfo> selected=anns.stream().filter(a->a.visible()==visible).toList();
-                    bytes.writeShort(selected.size());
-                    for(AnnotationInfo a:selected) {
-                        bytes.writeShort(pool.utf8(a.descriptor()));
-                        bytes.writeShort(a.values().size());
-                        for(Map.Entry<String,Object> entry:a.values().entrySet()) {
-                            bytes.writeShort(pool.utf8(entry.getKey()));
-                            emitAnnotationValue(bytes,entry.getValue());
+            for (Op op : ops) {
+                switch (op) {
+                    case LineOp(int line) -> cb.lineNumber(line);
+                    case MarkLabelOp(Label lbl) -> cb.labelBinding(resolve.apply(lbl));
+                    case SimpleOp(int opcode) -> emitSimpleOpcode(cb, opcode);
+                    case IntOp(int v) -> {
+                        switch (v) {
+                            case -1 -> cb.iconst_m1();
+                            case 0 -> cb.iconst_0();
+                            case 1 -> cb.iconst_1();
+                            case 2 -> cb.iconst_2();
+                            case 3 -> cb.iconst_3();
+                            case 4 -> cb.iconst_4();
+                            case 5 -> cb.iconst_5();
+                            default -> {
+                                if (v >= Byte.MIN_VALUE && v <= Byte.MAX_VALUE) cb.bipush(v);
+                                else if (v >= Short.MIN_VALUE && v <= Short.MAX_VALUE) cb.sipush(v);
+                                else cb.loadConstant(v);
+                            }
                         }
                     }
+                    case LongOp(long v) -> {
+                        if (v == 0L) cb.lconst_0();
+                        else if (v == 1L) cb.lconst_1();
+                        else cb.loadConstant(v);
+                    }
+                    case FloatOp(float v) -> {
+                        if (Float.floatToRawIntBits(v) == Float.floatToRawIntBits(0.0f)) cb.fconst_0();
+                        else if (v == 1.0f) cb.fconst_1();
+                        else if (v == 2.0f) cb.fconst_2();
+                        else cb.loadConstant(v);
+                    }
+                    case DoubleOp(double v) -> {
+                        if (Double.doubleToRawLongBits(v) == Double.doubleToRawLongBits(0.0d)) cb.dconst_0();
+                        else if (v == 1.0d) cb.dconst_1();
+                        else cb.loadConstant(v);
+                    }
+                    case StringOp(String s) -> cb.loadConstant(s);
+                    case ClassConstOp(String internalName) -> cb.loadConstant(toClassDesc(internalName));
+                    case CondyOp(String bsmOwner, String bsmName, String bsmDesc, String constName, String constDesc, List<ConstantDesc> bsmArgs) -> {
+                        DirectMethodHandleDesc bsm = MethodHandleDesc.ofMethod(
+                            DirectMethodHandleDesc.Kind.STATIC,
+                            toClassDesc(bsmOwner),
+                            bsmName,
+                            MethodTypeDesc.ofDescriptor(bsmDesc)
+                        );
+                        DynamicConstantDesc<?> condy = DynamicConstantDesc.ofNamed(
+                            bsm,
+                            constName,
+                            ClassDesc.ofDescriptor(constDesc),
+                            bsmArgs.toArray(ConstantDesc[]::new)
+                        );
+                        cb.loadConstant(condy);
+                    }
+                    case LocalOp(int opcode, int slot) -> {
+                        switch (opcode) {
+                            case 21 -> cb.iload(slot);
+                            case 22 -> cb.lload(slot);
+                            case 23 -> cb.fload(slot);
+                            case 24 -> cb.dload(slot);
+                            case 25 -> cb.aload(slot);
+                            case 54 -> cb.istore(slot);
+                            case 55 -> cb.lstore(slot);
+                            case 56 -> cb.fstore(slot);
+                            case 57 -> cb.dstore(slot);
+                            case 58 -> cb.astore(slot);
+                            default -> throw new IllegalStateException("Неподдерживаемый локальный opcode: " + opcode);
+                        }
+                    }
+                    case IincOp(int slot, int delta) -> cb.iinc(slot, delta);
+                    case FieldOp(int opcode, String owner, String name, String desc) -> {
+                        ClassDesc ownerCd = toClassDesc(owner);
+                        ClassDesc fieldCd = ClassDesc.ofDescriptor(desc);
+                        switch (opcode) {
+                            case 178 -> cb.getstatic(ownerCd, name, fieldCd);
+                            case 179 -> cb.putstatic(ownerCd, name, fieldCd);
+                            case 180 -> cb.getfield(ownerCd, name, fieldCd);
+                            case 181 -> cb.putfield(ownerCd, name, fieldCd);
+                            default -> throw new IllegalStateException("Неподдерживаемый opcode поля: " + opcode);
+                        }
+                    }
+                    case InvokeOp(int opcode, String owner, String name, String desc, boolean isInterface) -> {
+                        ClassDesc ownerCd = toClassDesc(owner);
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        switch (opcode) {
+                            case 182 -> cb.invokevirtual(ownerCd, name, mtd);
+                            case 183 -> cb.invokespecial(ownerCd, name, mtd, isInterface);
+                            case 184 -> cb.invokestatic(ownerCd, name, mtd, isInterface);
+                            default -> throw new IllegalStateException("Неподдерживаемый opcode вызова: " + opcode);
+                        }
+                    }
+                    case InvokeInterfaceOp(String owner, String name, String desc) -> {
+                        cb.invokeinterface(toClassDesc(owner), name, MethodTypeDesc.ofDescriptor(desc));
+                    }
+                    case LambdaOp(String owner, String implName, String implDesc, String captures,
+                                  String samInterface, String samMethod, String samDescriptor, String instantiatedDescriptor) -> {
+                        DirectMethodHandleDesc implHandle = MethodHandleDesc.ofMethod(
+                            DirectMethodHandleDesc.Kind.STATIC,
+                            toClassDesc(owner),
+                            implName,
+                            MethodTypeDesc.ofDescriptor(implDesc)
+                        );
+                        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
+                            BSM_LAMBDA_METAFACTORY,
+                            samMethod,
+                            MethodTypeDesc.ofDescriptor("(" + captures + ")L" + samInterface + ";"),
+                            MethodTypeDesc.ofDescriptor(samDescriptor),
+                            implHandle,
+                            MethodTypeDesc.ofDescriptor(instantiatedDescriptor)
+                        );
+                        cb.invokedynamic(callSite);
+                    }
+                    case ConcatOp(String recipe, String argumentDescriptor) -> {
+                        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
+                            BSM_STRING_CONCAT_WITH_CONSTANTS,
+                            "makeConcatWithConstants",
+                            MethodTypeDesc.ofDescriptor("(" + argumentDescriptor + ")Ljava/lang/String;"),
+                            recipe
+                        );
+                        cb.invokedynamic(callSite);
+                    }
+                    case TypeOp(int opcode, String internalName) -> {
+                        ClassDesc cd = toClassDesc(internalName);
+                        switch (opcode) {
+                            case 187 -> cb.new_(cd);
+                            case 189 -> cb.anewarray(cd);
+                            case 192 -> cb.checkcast(cd);
+                            case 193 -> cb.instanceOf(cd);
+                            default -> throw new IllegalStateException("Неподдерживаемый типовой opcode: " + opcode);
+                        }
+                    }
+                    case NewArrayOp(int atype) -> {
+                        TypeKind tk = switch (atype) {
+                            case 4 -> TypeKind.BOOLEAN;
+                            case 5 -> TypeKind.CHAR;
+                            case 6 -> TypeKind.FLOAT;
+                            case 7 -> TypeKind.DOUBLE;
+                            case 8 -> TypeKind.BYTE;
+                            case 9 -> TypeKind.SHORT;
+                            case 10 -> TypeKind.INT;
+                            case 11 -> TypeKind.LONG;
+                            default -> throw new IllegalStateException("Неизвестный atype для newarray: " + atype);
+                        };
+                        cb.newarray(tk);
+                    }
+                    case BranchOp(int opcode, Label target) -> {
+                        java.lang.classfile.Label dest = resolve.apply(target);
+                        switch (opcode) {
+                            case 153 -> cb.ifeq(dest);
+                            case 154 -> cb.ifne(dest);
+                            case 155 -> cb.iflt(dest);
+                            case 156 -> cb.ifge(dest);
+                            case 157 -> cb.ifgt(dest);
+                            case 158 -> cb.ifle(dest);
+                            case 159 -> cb.if_icmpeq(dest);
+                            case 160 -> cb.if_icmpne(dest);
+                            case 161 -> cb.if_icmplt(dest);
+                            case 162 -> cb.if_icmpge(dest);
+                            case 163 -> cb.if_icmpgt(dest);
+                            case 164 -> cb.if_icmple(dest);
+                            case 165 -> cb.if_acmpeq(dest);
+                            case 166 -> cb.if_acmpne(dest);
+                            case 167 -> cb.goto_(dest);
+                            case 198 -> cb.ifnull(dest);
+                            case 199 -> cb.ifnonnull(dest);
+                            default -> throw new IllegalStateException("Неподдерживаемый переход: " + opcode);
+                        }
+                    }
+                    case TableSwitchOp(int low, int high, Label defaultTarget, Map<Integer, Label> cases) -> {
+                        List<SwitchCase> sc = new ArrayList<>();
+                        for (Map.Entry<Integer, Label> e : cases.entrySet()) {
+                            sc.add(SwitchCase.of(e.getKey(), resolve.apply(e.getValue())));
+                        }
+                        cb.tableswitch(low, high, resolve.apply(defaultTarget), sc);
+                    }
+                    case LookupSwitchOp(Label defaultTarget, Map<Integer, Label> cases) -> {
+                        List<SwitchCase> sc = new ArrayList<>();
+                        List<Integer> sortedKeys = new ArrayList<>(cases.keySet());
+                        sortedKeys.sort(Integer::compareTo);
+                        for (int k : sortedKeys) {
+                            sc.add(SwitchCase.of(k, resolve.apply(cases.get(k))));
+                        }
+                        cb.lookupswitch(resolve.apply(defaultTarget), sc);
+                    }
                 }
-            });
-            out.writeShort(pool.utf8(visible?"RuntimeVisibleParameterAnnotations":"RuntimeInvisibleParameterAnnotations"));
-            out.writeInt(data.length);out.write(data);
+            }
+
+            cb.labelBinding(scopeEnd);
+
+            if (mainEntry) {
+                cb.localVariable(0, "args", ClassDesc.ofDescriptor("[Ljava/lang/String;"), scopeStart, scopeEnd);
+            }
+            if (explicitLocalScopes || !localVarDefs.isEmpty()) {
+                for (LocalVarDef lv : localVarDefs) {
+                    if (mainEntry && lv.slot() == 0 && "args".equals(lv.name())) continue;
+                    if (lv.name() == null || lv.name().startsWith("$") || "V".equals(lv.descriptor())) continue;
+                    cb.localVariable(
+                        lv.slot(),
+                        lv.name(),
+                        ClassDesc.ofDescriptor(lv.descriptor()),
+                        resolve.apply(lv.start()),
+                        resolve.apply(lv.end())
+                    );
+                }
+            } else {
+                java.util.Set<Integer> emittedLocalSlots = new java.util.HashSet<>();
+                if (mainEntry) emittedLocalSlots.add(0);
+                for (SemanticAnalyzer.Symbol sym : locals) {
+                    if (mainEntry && sym.slot == 0 && "args".equals(sym.name)) continue;
+                    if (sym.name == null || sym.name.startsWith("$") || sym.type == SemanticAnalyzer.Type.VOID) continue;
+                    if (sym.narrowedFromNullable || sym.narrowedCast || sym.flowSource != null) continue;
+                    if (!emittedLocalSlots.add(sym.slot)) continue;
+                    String desc = sym.mutableCapture ? "[Ljava/lang/Object;" : localTypeDescriptor(sym);
+                    cb.localVariable(sym.slot, sym.name, ClassDesc.ofDescriptor(desc), scopeStart, scopeEnd);
+                }
+            }
+
+            for (HandlerOp h : handlers) {
+                java.lang.classfile.Label s = resolve.apply(h.start());
+                java.lang.classfile.Label e = resolve.apply(h.end());
+                java.lang.classfile.Label target = resolve.apply(h.handler());
+                if (h.catchType() == null) {
+                    cb.exceptionCatchAll(s, e, target);
+                } else {
+                    cb.exceptionCatch(s, e, target, toClassDesc(h.catchType()));
+                }
+            }
+        }
+
+        private String localTypeDescriptor(SemanticAnalyzer.Symbol sym) {
+            if (localDescriptorResolver != null) return localDescriptorResolver.apply(sym.type, sym.className);
+            if (sym.type.base() == SemanticAnalyzer.Type.OBJECT && sym.className != null) {
+                if (sym.className.startsWith("[")) return sym.className.replace('.', '/');
+                return "L" + sym.className.replace('.', '/') + ";";
+            }
+            return sym.type.descriptor;
+        }
+
+        private static void emitSimpleOpcode(CodeBuilder cb, int opcode) {
+            switch (opcode) {
+                case 0 -> cb.nop();
+                case 1 -> cb.aconst_null();
+                case 2 -> cb.iconst_m1();
+                case 3 -> cb.iconst_0();
+                case 4 -> cb.iconst_1();
+                case 5 -> cb.iconst_2();
+                case 6 -> cb.iconst_3();
+                case 7 -> cb.iconst_4();
+                case 8 -> cb.iconst_5();
+                case 9 -> cb.lconst_0();
+                case 10 -> cb.lconst_1();
+                case 11 -> cb.fconst_0();
+                case 12 -> cb.fconst_1();
+                case 13 -> cb.fconst_2();
+                case 14 -> cb.dconst_0();
+                case 15 -> cb.dconst_1();
+                case 46 -> cb.iaload();
+                case 47 -> cb.laload();
+                case 48 -> cb.faload();
+                case 49 -> cb.daload();
+                case 50 -> cb.aaload();
+                case 51 -> cb.baload();
+                case 52 -> cb.caload();
+                case 53 -> cb.saload();
+                case 79 -> cb.iastore();
+                case 80 -> cb.lastore();
+                case 81 -> cb.fastore();
+                case 82 -> cb.dastore();
+                case 83 -> cb.aastore();
+                case 84 -> cb.bastore();
+                case 85 -> cb.castore();
+                case 86 -> cb.sastore();
+                case 87 -> cb.pop();
+                case 88 -> cb.pop2();
+                case 89 -> cb.dup();
+                case 90 -> cb.dup_x1();
+                case 91 -> cb.dup_x2();
+                case 92 -> cb.dup2();
+                case 95 -> cb.swap();
+                case 96 -> cb.iadd();
+                case 97 -> cb.ladd();
+                case 98 -> cb.fadd();
+                case 99 -> cb.dadd();
+                case 100 -> cb.isub();
+                case 101 -> cb.lsub();
+                case 102 -> cb.fsub();
+                case 103 -> cb.dsub();
+                case 104 -> cb.imul();
+                case 105 -> cb.lmul();
+                case 106 -> cb.fmul();
+                case 107 -> cb.dmul();
+                case 108 -> cb.idiv();
+                case 109 -> cb.ldiv();
+                case 110 -> cb.fdiv();
+                case 111 -> cb.ddiv();
+                case 112 -> cb.irem();
+                case 113 -> cb.lrem();
+                case 114 -> cb.frem();
+                case 115 -> cb.drem();
+                case 116 -> cb.ineg();
+                case 117 -> cb.lneg();
+                case 118 -> cb.fneg();
+                case 119 -> cb.dneg();
+                case 120 -> cb.ishl();
+                case 121 -> cb.lshl();
+                case 122 -> cb.ishr();
+                case 123 -> cb.lshr();
+                case 124 -> cb.iushr();
+                case 125 -> cb.lushr();
+                case 126 -> cb.iand();
+                case 127 -> cb.land();
+                case 128 -> cb.ior();
+                case 129 -> cb.lor();
+                case 130 -> cb.ixor();
+                case 131 -> cb.lxor();
+                case 133 -> cb.i2l();
+                case 134 -> cb.i2f();
+                case 135 -> cb.i2d();
+                case 136 -> cb.l2i();
+                case 137 -> cb.l2f();
+                case 138 -> cb.l2d();
+                case 139 -> cb.f2i();
+                case 140 -> cb.f2l();
+                case 141 -> cb.f2d();
+                case 142 -> cb.d2i();
+                case 143 -> cb.d2l();
+                case 144 -> cb.d2f();
+                case 145 -> cb.i2b();
+                case 146 -> cb.i2c();
+                case 147 -> cb.i2s();
+                case 148 -> cb.lcmp();
+                case 149 -> cb.fcmpl();
+                case 150 -> cb.fcmpg();
+                case 151 -> cb.dcmpl();
+                case 152 -> cb.dcmpg();
+                case 172 -> cb.ireturn();
+                case 173 -> cb.lreturn();
+                case 174 -> cb.freturn();
+                case 175 -> cb.dreturn();
+                case 176 -> cb.areturn();
+                case 177 -> cb.return_();
+                case 190 -> cb.arraylength();
+                case 191 -> cb.athrow();
+                default -> throw new IllegalStateException("Неподдерживаемый opcode JVM: " + opcode);
+            }
         }
     }
 
-    public record FieldDef(String name,String descriptor,int access,String signature,List<AnnotationInfo> annotations) {
-        public FieldDef(String name,String descriptor,int access){this(name,descriptor,access,null,List.of());}
-        public FieldDef(String name,String descriptor,int access,String signature){this(name,descriptor,access,signature,List.of());}
-    }
-    public record InstanceMethod(String name,String descriptor,Code code,int access,String signature,
-                                 List<AnnotationInfo> annotations,List<List<AnnotationInfo>> parameterAnnotations) {
-        public InstanceMethod(String name,String descriptor,Code code,int access){this(name,descriptor,code,access,null,List.of(),List.of());}
-        public InstanceMethod(String name,String descriptor,Code code,int access,String signature){this(name,descriptor,code,access,signature,List.of(),List.of());}
-        public InstanceMethod(String name,String descriptor,Code code,int access,String signature,List<AnnotationInfo> annotations) {
-            this(name,descriptor,code,access,signature,annotations,List.of());
+    public record MethodDef(String name, String descriptor, Code code, String signature,
+                            List<AnnotationInfo> annotations, List<List<AnnotationInfo>> parameterAnnotations) {
+        public MethodDef(String name, String descriptor, Code code) { this(name, descriptor, code, null, List.of(), List.of()); }
+        public MethodDef(String name, String descriptor, Code code, String signature) {
+            this(name, descriptor, code, signature, List.of(), List.of());
         }
+    }
+
+    public record AnnotationInfo(String descriptor, Map<String, Object> values, boolean visible) {}
+
+    public record FieldDef(String name, String descriptor, int access, String signature, List<AnnotationInfo> annotations) {
+        public FieldDef(String name, String descriptor, int access) { this(name, descriptor, access, null, List.of()); }
+        public FieldDef(String name, String descriptor, int access, String signature) { this(name, descriptor, access, signature, List.of()); }
+    }
+
+    public record InstanceMethod(String name, String descriptor, Code code, int access, String signature,
+                                 List<AnnotationInfo> annotations, List<List<AnnotationInfo>> parameterAnnotations) {
+        public InstanceMethod(String name, String descriptor, Code code, int access) { this(name, descriptor, code, access, null, List.of(), List.of()); }
+        public InstanceMethod(String name, String descriptor, Code code, int access, String signature) { this(name, descriptor, code, access, signature, List.of(), List.of()); }
+        public InstanceMethod(String name, String descriptor, Code code, int access, String signature, List<AnnotationInfo> annotations) {
+            this(name, descriptor, code, access, signature, annotations, List.of());
+        }
+    }
+
+    public record InnerClassDef(String innerInternal, String outerInternal, String simpleName, int access) {}
+
+    public byte[] create(String internalName, String sourceName, Code main, List<MethodDef> userMethods) {
+        return create(internalName, sourceName, main, userMethods, IrkutMetadataDef.empty(""));
+    }
+
+    public byte[] create(String internalName, String sourceName, Code main, List<MethodDef> userMethods, IrkutMetadataDef metadata) {
+        registerClassHierarchy(internalName, "java/lang/Object", false);
+        ClassDesc thisClass = toClassDesc(internalName);
+        return classFileEngine().build(thisClass, cb -> {
+            cb.withVersion(java.lang.classfile.ClassFile.latestMajorVersion(), 0);
+            cb.withFlags(0x0021);
+            cb.withSuperclass(ClassDesc.of("java.lang.Object"));
+            cb.with(SourceFileAttribute.of(sourceName));
+
+            List<Annotation> runtimeAnns = new ArrayList<>();
+            if (metadata != null) {
+                runtimeAnns.add(buildIrkutMetadataAnnotation(metadata));
+            }
+            if (!runtimeAnns.isEmpty()) {
+                cb.with(RuntimeVisibleAnnotationsAttribute.of(runtimeAnns));
+            }
+
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), 0x0001, codeBuilder -> {
+                codeBuilder.aload(0);
+                codeBuilder.invokespecial(ClassDesc.of("java.lang.Object"), "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                codeBuilder.return_();
+            });
+
+            if (main != null) {
+                cb.withMethodBody("main", MethodTypeDesc.ofDescriptor("([Ljava/lang/String;)V"), 0x0009, main::emitTo);
+            }
+
+            for (MethodDef method : userMethods) {
+                cb.withMethod(method.name(), MethodTypeDesc.ofDescriptor(method.descriptor()), 0x0009, mb -> {
+                    if (method.signature() != null) {
+                        mb.with(SignatureAttribute.of(java.lang.classfile.MethodSignature.parseFrom(method.signature())));
+                    }
+                    emitAnnotationsOnBuilder(mb, method.annotations());
+                    emitParameterAnnotationsOnBuilder(mb, method.parameterAnnotations());
+                    if (method.code() != null) {
+                        mb.withCode(method.code()::emitTo);
+                    }
+                });
+            }
+        });
     }
 
     public byte[] createObject(String internalName, String sourceName, String parent,
                                List<String> interfaces, int classFlags,
                                List<FieldDef> fields, List<InstanceMethod> methods) {
-        return createObject(internalName,sourceName,parent,interfaces,classFlags,fields,methods,null);
-    }
-    public record InnerClassDef(String innerInternal,String outerInternal,String simpleName,int access) {}
-
-    public byte[] createObject(String internalName, String sourceName, String parent,
-                               List<String> interfaces, int classFlags,
-                               List<FieldDef> fields, List<InstanceMethod> methods,String classSignature) {
-        return createObject(internalName,sourceName,parent,interfaces,classFlags,fields,methods,
-                classSignature,List.of(),null,List.of());
-    }
-    public byte[] createObject(String internalName, String sourceName, String parent,
-                               List<String> interfaces, int classFlags,
-                               List<FieldDef> fields, List<InstanceMethod> methods,String classSignature,
-                               List<InnerClassDef> nested,String nestHost,List<String> nestMembers) {
-        return createObject(internalName,sourceName,parent,interfaces,classFlags,fields,methods,classSignature,
-                            nested,nestHost,nestMembers,List.of());
+        return createObject(internalName, sourceName, parent, interfaces, classFlags, fields, methods, null);
     }
 
     public byte[] createObject(String internalName, String sourceName, String parent,
                                List<String> interfaces, int classFlags,
-                               List<FieldDef> fields, List<InstanceMethod> methods,String classSignature,
-                               List<InnerClassDef> nested,String nestHost,List<String> nestMembers,
+                               List<FieldDef> fields, List<InstanceMethod> methods, String classSignature) {
+        return createObject(internalName, sourceName, parent, interfaces, classFlags, fields, methods,
+            classSignature, List.of(), null, List.of());
+    }
+
+    public byte[] createObject(String internalName, String sourceName, String parent,
+                               List<String> interfaces, int classFlags,
+                               List<FieldDef> fields, List<InstanceMethod> methods, String classSignature,
+                               List<InnerClassDef> nested, String nestHost, List<String> nestMembers) {
+        return createObject(internalName, sourceName, parent, interfaces, classFlags, fields, methods, classSignature,
+            nested, nestHost, nestMembers, List.of(), IrkutMetadataDef.empty(""));
+    }
+
+    public byte[] createObject(String internalName, String sourceName, String parent,
+                               List<String> interfaces, int classFlags,
+                               List<FieldDef> fields, List<InstanceMethod> methods, String classSignature,
+                               List<InnerClassDef> nested, String nestHost, List<String> nestMembers,
                                List<AnnotationInfo> annotations) {
-        List<EncodedMethod> encoded = new ArrayList<>();
-        for (InstanceMethod method : methods) encoded.add(new EncodedMethod(method.name(), method.descriptor(),
-                method.code(), method.code()==null ? null : method.code().finish(),
-                method.code()==null ? null : method.code().stackMap()));
-        int thisClass = pool.clazz(internalName);
-        int superClass = pool.clazz(parent == null ? "java/lang/Object" : parent);
-        List<Integer> interfaceIndices = interfaces.stream().map(pool::clazz).toList();
-        int codeName = pool.utf8("Code");
-        int stackMapName = pool.utf8("StackMapTable");
-        int sourceFileName = pool.utf8("SourceFile");
-        int bootstrapName = bootstraps.isEmpty() ? 0 : pool.utf8("BootstrapMethods");
-        int sourceText = pool.utf8(sourceName);
-        int innerAttributeName=nested.isEmpty()?0:pool.utf8("InnerClasses");
-        for(InnerClassDef item:nested){pool.clazz(item.innerInternal());pool.clazz(item.outerInternal());pool.utf8(item.simpleName());}
-        int nestHostAttributeName=nestHost==null?0:pool.utf8("NestHost");
-        if(nestHost!=null)pool.clazz(nestHost);
-        int nestMembersAttributeName=nestMembers.isEmpty()?0:pool.utf8("NestMembers");
-        for(String member:nestMembers)pool.clazz(member);
-        boolean hasSignature=classSignature!=null || fields.stream().anyMatch(f->f.signature()!=null)
-                || methods.stream().anyMatch(m->m.signature()!=null);
-        int signatureName=hasSignature?pool.utf8("Signature"):0;
-        if(classSignature!=null)pool.utf8(classSignature);
-        prepareAnnotations(annotations);
-        for (FieldDef field : fields) {
-            prepareAnnotations(field.annotations());
-            pool.utf8(field.name());pool.utf8(field.descriptor());
-            if(field.signature()!=null)pool.utf8(field.signature());
-        }
-        for (int i=0;i<encoded.size();i++) {
-            EncodedMethod method=encoded.get(i);
-            prepareAnnotations(methods.get(i).annotations());
-            prepareParameterAnnotations(methods.get(i).parameterAnnotations());
-            pool.utf8(method.name());pool.utf8(method.descriptor());
-            if(methods.get(i).signature()!=null)pool.utf8(methods.get(i).signature());
-        }
-        return write(out -> {
-            out.writeInt(0xCAFEBABE);
-            out.writeShort(0); out.writeShort(65);
-            pool.output(out);
-            out.writeShort(classFlags);
-            out.writeShort(thisClass); out.writeShort(superClass);
-            out.writeShort(interfaceIndices.size());
-            for(int item : interfaceIndices)out.writeShort(item);
-            out.writeShort(fields.size());
+        return createObject(internalName, sourceName, parent, interfaces, classFlags, fields, methods, classSignature,
+            nested, nestHost, nestMembers, annotations, IrkutMetadataDef.empty(""));
+    }
+
+    public byte[] createObject(String internalName, String sourceName, String parent,
+                               List<String> interfaces, int classFlags,
+                               List<FieldDef> fields, List<InstanceMethod> methods, String classSignature,
+                               List<InnerClassDef> nested, String nestHost, List<String> nestMembers,
+                               List<AnnotationInfo> annotations, IrkutMetadataDef metadata) {
+        boolean isInterface = (classFlags & 0x0200) != 0;
+        String effectiveParent = parent == null ? "java/lang/Object" : parent;
+        registerClassHierarchy(internalName, effectiveParent, isInterface);
+
+        ClassDesc thisClass = toClassDesc(internalName);
+        return classFileEngine().build(thisClass, cb -> {
+            cb.withVersion(java.lang.classfile.ClassFile.latestMajorVersion(), 0);
+            cb.withFlags(classFlags);
+            cb.withSuperclass(toClassDesc(effectiveParent));
+            if (!interfaces.isEmpty()) {
+                List<ClassDesc> ifaceDescs = interfaces.stream().map(ClassFile::toClassDesc).toList();
+                cb.withInterfaceSymbols(ifaceDescs);
+            }
+            cb.with(SourceFileAttribute.of(sourceName));
+            if (classSignature != null) {
+                cb.with(SignatureAttribute.of(java.lang.classfile.ClassSignature.parseFrom(classSignature)));
+            }
+            if (!nested.isEmpty()) {
+                List<InnerClassInfo> infos = new ArrayList<>();
+                for (InnerClassDef item : nested) {
+                    infos.add(InnerClassInfo.of(
+                        toClassDesc(item.innerInternal()),
+                        Optional.of(toClassDesc(item.outerInternal())),
+                        Optional.of(item.simpleName()),
+                        item.access()
+                    ));
+                }
+                cb.with(InnerClassesAttribute.of(infos));
+            }
+            if (nestHost != null) {
+                cb.with(NestHostAttribute.of(toClassDesc(nestHost)));
+            }
+            if (!nestMembers.isEmpty()) {
+                List<ClassDesc> memberDescs = nestMembers.stream().map(ClassFile::toClassDesc).toList();
+                cb.with(NestMembersAttribute.ofSymbols(memberDescs));
+            }
+
+            List<AnnotationInfo> allClassAnnotations = new ArrayList<>(annotations);
+            if (metadata != null) {
+                allClassAnnotations.add(toAnnotationInfo(metadata));
+            }
+            emitAnnotationsOnBuilder(cb, allClassAnnotations);
+
             for (FieldDef field : fields) {
-                out.writeShort(field.access());
-                out.writeShort(pool.utf8(field.name()));
-                out.writeShort(pool.utf8(field.descriptor()));
-                out.writeShort((field.signature()==null?0:1)+annotationAttributeCount(field.annotations()));
-                if(field.signature()!=null) {
-                    out.writeShort(signatureName);out.writeInt(2);out.writeShort(pool.utf8(field.signature()));
-                }
-                emitAnnotationAttributes(out,field.annotations());
+                cb.withField(field.name(), ClassDesc.ofDescriptor(field.descriptor()), fb -> {
+                    fb.withFlags(field.access());
+                    if (field.signature() != null) {
+                        fb.with(SignatureAttribute.of(java.lang.classfile.Signature.parseFrom(field.signature())));
+                    }
+                    emitAnnotationsOnBuilder(fb, field.annotations());
+                });
             }
-            out.writeShort(encoded.size());
-            for (int i=0; i<encoded.size(); i++) {
-                EncodedMethod method=encoded.get(i);
-                out.writeShort(methods.get(i).access());
-                out.writeShort(pool.utf8(method.name()));
-                out.writeShort(pool.utf8(method.descriptor()));
-                String methodSignature=methods.get(i).signature();
-                out.writeShort((method.code()==null?0:1)+(methodSignature==null?0:1)+
-                        annotationAttributeCount(methods.get(i).annotations())+
-                        parameterAnnotationAttributeCount(methods.get(i).parameterAnnotations()));
-                if(method.code()!=null)
-                    emitCodeAttribute(out,codeName,stackMapName,method.bytes(),512,
-                            method.code().maxLocals,method.frames(),true,
-                            method.code().exceptionTable(),method.code().handlerCount());
-                if(methodSignature!=null) {
-                    out.writeShort(signatureName);out.writeInt(2);out.writeShort(pool.utf8(methodSignature));
-                }
-                emitAnnotationAttributes(out,methods.get(i).annotations());
-                emitParameterAnnotationAttributes(out,methods.get(i).parameterAnnotations());
-            }
-            out.writeShort((bootstraps.isEmpty()?1:2)+(classSignature==null?0:1)
-                    +(nested.isEmpty()?0:1)+(nestHost==null?0:1)+(nestMembers.isEmpty()?0:1)
-                    +annotationAttributeCount(annotations));
-            out.writeShort(sourceFileName);out.writeInt(2);out.writeShort(sourceText);
-            if(classSignature!=null) {
-                out.writeShort(signatureName);out.writeInt(2);out.writeShort(pool.utf8(classSignature));
-            }
-            if(!nested.isEmpty()) {
-                out.writeShort(innerAttributeName);out.writeInt(2+8*nested.size());
-                out.writeShort(nested.size());
-                for(InnerClassDef item:nested) {
-                    out.writeShort(pool.clazz(item.innerInternal()));
-                    out.writeShort(pool.clazz(item.outerInternal()));
-                    out.writeShort(pool.utf8(item.simpleName()));
-                    out.writeShort(item.access());
-                }
-            }
-            if(nestHost!=null) {
-                out.writeShort(nestHostAttributeName);out.writeInt(2);out.writeShort(pool.clazz(nestHost));
-            }
-            if(!nestMembers.isEmpty()) {
-                out.writeShort(nestMembersAttributeName);out.writeInt(2+2*nestMembers.size());
-                out.writeShort(nestMembers.size());
-                for(String item:nestMembers)out.writeShort(pool.clazz(item));
-            }
-            emitAnnotationAttributes(out,annotations);
-            if (!bootstraps.isEmpty()) {
-                writeBootstrapMethods(out,bootstrapName);
+
+            for (InstanceMethod method : methods) {
+                cb.withMethod(method.name(), MethodTypeDesc.ofDescriptor(method.descriptor()), method.access(), mb -> {
+                    if (method.signature() != null) {
+                        mb.with(SignatureAttribute.of(java.lang.classfile.MethodSignature.parseFrom(method.signature())));
+                    }
+                    emitAnnotationsOnBuilder(mb, method.annotations());
+                    emitParameterAnnotationsOnBuilder(mb, method.parameterAnnotations());
+                    if (method.code() != null) {
+                        mb.withCode(method.code()::emitTo);
+                    }
+                });
             }
         });
     }
 
-    private static void emitCodeAttribute(DataOutputStream out, int codeName, int stackMapName,
-                                          byte[] code, int maxStack, int maxLocals,
-                                          byte[] frames, boolean hasFrames) throws IOException {
-        emitCodeAttribute(out,codeName,stackMapName,code,maxStack,maxLocals,frames,hasFrames,new byte[0],0);
+    public static AnnotationInfo toAnnotationInfo(IrkutMetadataDef meta) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("schemaVersion", meta.schemaVersion());
+        values.put("compilerVersion", meta.compilerVersion());
+        values.put("module", meta.module());
+        values.put("moduleInternal", meta.moduleInternal());
+        values.put("nullability", meta.nullability());
+        values.put("properties", meta.properties());
+        values.put("defaultParameters", meta.defaultParameters());
+        values.put("layout", meta.layout());
+        return new AnnotationInfo("Lиркут/рантайм/IrkutMetadata;", values, true);
     }
-    private static void emitCodeAttribute(DataOutputStream out, int codeName, int stackMapName,
-                                          byte[] code, int maxStack, int maxLocals,
-                                          byte[] frames, boolean hasFrames, byte[] exceptionTable, int handlerCount) throws IOException {
-        out.writeShort(codeName);
-        int nestedLength = hasFrames ? 6 + frames.length : 0;
-        out.writeInt(12 + code.length + nestedLength + exceptionTable.length);
-        out.writeShort(maxStack);
-        out.writeShort(maxLocals);
-        out.writeInt(code.length);
-        out.write(code);
-        out.writeShort(handlerCount);
-        out.write(exceptionTable);
-        out.writeShort(hasFrames ? 1 : 0);
-        if (hasFrames) {
-            out.writeShort(stackMapName);
-            out.writeInt(frames.length);
-            out.write(frames);
+
+    private static Annotation buildIrkutMetadataAnnotation(IrkutMetadataDef meta) {
+        return toClassFileAnnotation(toAnnotationInfo(meta));
+    }
+
+    private static void emitAnnotationsOnBuilder(ClassBuilder cb, List<AnnotationInfo> annotations) {
+        List<Annotation> vis = new ArrayList<>();
+        List<Annotation> invis = new ArrayList<>();
+        for (AnnotationInfo info : annotations) {
+            if (info.visible()) vis.add(toClassFileAnnotation(info));
+            else invis.add(toClassFileAnnotation(info));
         }
+        if (!vis.isEmpty()) cb.with(RuntimeVisibleAnnotationsAttribute.of(vis));
+        if (!invis.isEmpty()) cb.with(RuntimeInvisibleAnnotationsAttribute.of(invis));
+    }
+
+    private static void emitAnnotationsOnBuilder(java.lang.classfile.FieldBuilder fb, List<AnnotationInfo> annotations) {
+        List<Annotation> vis = new ArrayList<>();
+        List<Annotation> invis = new ArrayList<>();
+        for (AnnotationInfo info : annotations) {
+            if (info.visible()) vis.add(toClassFileAnnotation(info));
+            else invis.add(toClassFileAnnotation(info));
+        }
+        if (!vis.isEmpty()) fb.with(RuntimeVisibleAnnotationsAttribute.of(vis));
+        if (!invis.isEmpty()) fb.with(RuntimeInvisibleAnnotationsAttribute.of(invis));
+    }
+
+    private static void emitAnnotationsOnBuilder(java.lang.classfile.MethodBuilder mb, List<AnnotationInfo> annotations) {
+        List<Annotation> vis = new ArrayList<>();
+        List<Annotation> invis = new ArrayList<>();
+        for (AnnotationInfo info : annotations) {
+            if (info.visible()) vis.add(toClassFileAnnotation(info));
+            else invis.add(toClassFileAnnotation(info));
+        }
+        if (!vis.isEmpty()) mb.with(RuntimeVisibleAnnotationsAttribute.of(vis));
+        if (!invis.isEmpty()) mb.with(RuntimeInvisibleAnnotationsAttribute.of(invis));
+    }
+
+    private static void emitParameterAnnotationsOnBuilder(java.lang.classfile.MethodBuilder mb, List<List<AnnotationInfo>> paramAnns) {
+        if (paramAnns == null || paramAnns.isEmpty()) return;
+        boolean hasVis = false;
+        boolean hasInvis = false;
+        List<List<Annotation>> visList = new ArrayList<>();
+        List<List<Annotation>> invisList = new ArrayList<>();
+        for (List<AnnotationInfo> list : paramAnns) {
+            List<Annotation> v = new ArrayList<>();
+            List<Annotation> iv = new ArrayList<>();
+            for (AnnotationInfo info : list) {
+                if (info.visible()) { v.add(toClassFileAnnotation(info)); hasVis = true; }
+                else { iv.add(toClassFileAnnotation(info)); hasInvis = true; }
+            }
+            visList.add(v);
+            invisList.add(iv);
+        }
+        if (hasVis) mb.with(RuntimeVisibleParameterAnnotationsAttribute.of(visList));
+        if (hasInvis) mb.with(RuntimeInvisibleParameterAnnotationsAttribute.of(invisList));
+    }
+
+    private static Annotation toClassFileAnnotation(AnnotationInfo info) {
+        List<AnnotationElement> elements = new ArrayList<>();
+        for (Map.Entry<String, Object> entry : info.values().entrySet()) {
+            elements.add(AnnotationElement.of(entry.getKey(), toAnnotationValue(entry.getValue())));
+        }
+        return Annotation.of(ClassDesc.ofDescriptor(info.descriptor()), elements);
+    }
+
+    private static AnnotationValue toAnnotationValue(Object value) {
+        if (value instanceof List<?> list) {
+            List<AnnotationValue> items = new ArrayList<>(list.size());
+            for (Object item : list) items.add(toAnnotationValue(item));
+            return AnnotationValue.ofArray(items);
+        }
+        if (value instanceof AnnotationInfo nested) {
+            return AnnotationValue.ofAnnotation(toClassFileAnnotation(nested));
+        }
+        if (value instanceof ClassRefValue crv) {
+            return AnnotationValue.ofClass(ClassDesc.ofDescriptor(crv.descriptor()));
+        }
+        if (value instanceof EnumRefValue erv) {
+            return AnnotationValue.ofEnum(ClassDesc.ofDescriptor(erv.enumDescriptor()), erv.constantName());
+        }
+        if (value instanceof Enum<?> e) {
+            String desc = "L" + e.getDeclaringClass().getName().replace('.', '/') + ";";
+            return AnnotationValue.ofEnum(ClassDesc.ofDescriptor(desc), e.name());
+        }
+        if (value instanceof Class<?> cls) {
+            String desc = cls.isArray() ? cls.getName().replace('.', '/') : "L" + cls.getName().replace('.', '/') + ";";
+            return AnnotationValue.ofClass(ClassDesc.ofDescriptor(desc));
+        }
+        if (value instanceof String s) return AnnotationValue.ofString(s);
+        if (value instanceof Boolean b) return AnnotationValue.ofBoolean(b);
+        if (value instanceof Byte b) return AnnotationValue.ofByte(b);
+        if (value instanceof Short s) return AnnotationValue.ofShort(s);
+        if (value instanceof Character c) return AnnotationValue.ofChar(c);
+        if (value instanceof Integer i) return AnnotationValue.ofInt(i);
+        if (value instanceof Long l) return AnnotationValue.ofLong(l);
+        if (value instanceof Float f) return AnnotationValue.ofFloat(f);
+        if (value instanceof Double d) return AnnotationValue.ofDouble(d);
+        throw new IllegalStateException("Недопустимое значение JVM-аннотации: " + value);
+    }
+
+    public static ClassDesc toClassDesc(String internalOrDescriptor) {
+        if (internalOrDescriptor == null || internalOrDescriptor.isEmpty()) {
+            return ClassDesc.of("java.lang.Object");
+        }
+        String norm = internalOrDescriptor.replace('.', '/');
+        if (norm.startsWith("[") || (norm.startsWith("L") && norm.endsWith(";"))) {
+            return ClassDesc.ofDescriptor(norm);
+        }
+        return ClassDesc.ofInternalName(norm);
+    }
+
+    private static int countDescriptorArgs(String desc) {
+        int count = 0;
+        int i = 0;
+        while (i < desc.length()) {
+            char c = desc.charAt(i);
+            if (c == '[') {
+                i++;
+                continue;
+            }
+            if (c == 'L') {
+                int semi = desc.indexOf(';', i + 1);
+                if (semi < 0) break;
+                count++;
+                i = semi + 1;
+            } else {
+                count++;
+                i++;
+            }
+        }
+        return count;
     }
 
     public Code code(List<SemanticAnalyzer.Symbol> locals, int maxLocals) { return new Code(locals, maxLocals, true); }

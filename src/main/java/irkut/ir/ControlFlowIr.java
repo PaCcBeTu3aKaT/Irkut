@@ -57,6 +57,18 @@ public final class ControlFlowIr {
                 edge(check,yes,"true");edge(check,no,"false");edge(check,ctx.throwing,"exception");
                 return check;
             }
+            if(stmt instanceof Ast.WhenStmt w) {
+                int check=node(w,"when");
+                boolean hasElse=false;
+                for(Ast.WhenCase c:w.cases) {
+                    if(c.isElse)hasElse=true;
+                    int branch=c.blockBody==null?next:block(c.blockBody.statements(),next,ctx);
+                    edge(check,branch,c.isElse?"else":"case");
+                }
+                if(!hasElse)edge(check,next,"fallthrough");
+                edge(check,ctx.throwing,"exception");
+                return check;
+            }
             if(stmt instanceof Ast.While s) {
                 int check=node(s,"while");
                 int latch=node(null,"while-latch");
@@ -138,7 +150,8 @@ public final class ControlFlowIr {
         for(Ast.Stmt statement:statements) {
             if(statement instanceof Ast.Block b) {
                 if(!linear(b.statements()))return false;
-            }else if(statement instanceof Ast.If || statement instanceof Ast.While ||
+            }else if(statement instanceof Ast.If || statement instanceof Ast.WhenStmt ||
+                    statement instanceof Ast.While ||
                     statement instanceof Ast.ForEach || statement instanceof Ast.ForRange ||
                     statement instanceof Ast.TryCatch || statement instanceof Ast.Using ||
                     statement instanceof Ast.Break || statement instanceof Ast.Continue)

@@ -16,6 +16,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> new double[size];
             case 4 -> new boolean[size];
             case 5 -> new float[size];
+            case 6 -> new byte[size];
+            case 7 -> new short[size];
+            case 8 -> new char[size];
             case 0 -> new Object[size];
             default -> throw new IllegalArgumentException("Неизвестный код элемента массива: " + kind);
         };
@@ -31,6 +34,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> ((double[])storage)[index];
             case 4 -> ((boolean[])storage)[index];
             case 5 -> ((float[])storage)[index];
+            case 6 -> ((byte[])storage)[index];
+            case 7 -> ((short[])storage)[index];
+            case 8 -> ((char[])storage)[index];
             default -> ((Object[])storage)[index];
         };
     }
@@ -55,6 +61,18 @@ public final class Массив<T> implements Iterable<T> {
     public boolean получить_логическое(int index) {
         check(index);
         return kind==4 ? ((boolean[])storage)[index] : ((Boolean)((Object[])storage)[index]).booleanValue();
+    }
+    public byte получить_байт(int index) {
+        check(index);
+        return kind==6 ? ((byte[])storage)[index] : ((Number)((Object[])storage)[index]).byteValue();
+    }
+    public short получить_целое16(int index) {
+        check(index);
+        return kind==7 ? ((short[])storage)[index] : ((Number)((Object[])storage)[index]).shortValue();
+    }
+    public char получить_символ(int index) {
+        check(index);
+        return kind==8 ? ((char[])storage)[index] : ((Character)((Object[])storage)[index]).charValue();
     }
     // Specialized setters keep primitive literals out of boxing conversions.
     public void установить_целое32(int index,int value) {
@@ -87,6 +105,24 @@ public final class Массив<T> implements Iterable<T> {
         else if(kind==0) ((Object[])storage)[index]=value;
         else throw new IllegalStateException("Неверный тип массива");
     }
+    public void установить_байт(int index,byte value) {
+        check(index);
+        if(kind==6) ((byte[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_целое16(int index,short value) {
+        check(index);
+        if(kind==7) ((short[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_символ(int index,char value) {
+        check(index);
+        if(kind==8) ((char[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
     public void установить(int index,T value) {
         check(index);
         switch(kind) {
@@ -95,6 +131,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> ((double[])storage)[index]=((Number)value).doubleValue();
             case 4 -> ((boolean[])storage)[index]=(Boolean)value;
             case 5 -> ((float[])storage)[index]=((Number)value).floatValue();
+            case 6 -> ((byte[])storage)[index]=((Number)value).byteValue();
+            case 7 -> ((short[])storage)[index]=((Number)value).shortValue();
+            case 8 -> ((char[])storage)[index]=(Character)value;
             default -> ((Object[])storage)[index]=value;
         }
     }
@@ -123,6 +162,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> Arrays.equals((double[])storage,(double[])other.storage);
             case 4 -> Arrays.equals((boolean[])storage,(boolean[])other.storage);
             case 5 -> Arrays.equals((float[])storage,(float[])other.storage);
+            case 6 -> Arrays.equals((byte[])storage,(byte[])other.storage);
+            case 7 -> Arrays.equals((short[])storage,(short[])other.storage);
+            case 8 -> Arrays.equals((char[])storage,(char[])other.storage);
             default -> throw new IllegalStateException("Неизвестный код массива: " + kind);
         };
     }
@@ -135,6 +177,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> Arrays.hashCode((double[])storage);
             case 4 -> Arrays.hashCode((boolean[])storage);
             case 5 -> Arrays.hashCode((float[])storage);
+            case 6 -> Arrays.hashCode((byte[])storage);
+            case 7 -> Arrays.hashCode((short[])storage);
+            case 8 -> Arrays.hashCode((char[])storage);
             default -> throw new IllegalStateException("Хеш не-примитивного массива");
         };
     }
@@ -145,6 +190,9 @@ public final class Массив<T> implements Iterable<T> {
             case 3 -> Arrays.toString((double[])storage);
             case 4 -> Arrays.toString((boolean[])storage);
             case 5 -> Arrays.toString((float[])storage);
+            case 6 -> Arrays.toString((byte[])storage);
+            case 7 -> Arrays.toString((short[])storage);
+            case 8 -> Arrays.toString((char[])storage);
             case 0 -> Arrays.toString((Object[])storage);
             default -> throw new IllegalStateException("Неизвестный код массива: " + kind);
         };

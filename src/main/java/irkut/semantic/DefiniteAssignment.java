@@ -98,6 +98,25 @@ public final class DefiniteAssignment {
             Node no=block(branch.elseBlock(),next,targets);
             return condition(branch.condition(),yes,no,targets.throwing);
         }
+        if(stmt instanceof Ast.WhenStmt when) {
+            Node fallthrough=next;
+            for(int i=when.cases.size()-1;i>=0;i--) {
+                Ast.WhenCase c=when.cases.get(i);
+                Node body=block(c.blockBody,next,targets);
+                if(c.isElse) {
+                    fallthrough=body;
+                } else {
+                    Node check=select(body,fallthrough);
+                    for(int p=c.patterns.size()-1;p>=0;p--) {
+                        Ast.WhenPattern pat=c.patterns.get(p);
+                        if(!pat.typeCheck && pat.value!=null)
+                            check=expression(pat.value,check,targets.throwing);
+                    }
+                    fallthrough=check;
+                }
+            }
+            return when.subject==null?fallthrough:expression(when.subject,fallthrough,targets.throwing);
+        }
         if(stmt instanceof Ast.While loop) {
             Node head=node(Action.NONE,null,null);
             Targets inside=new Targets(targets.returning,targets.throwing,next,head);
@@ -147,6 +166,7 @@ public final class DefiniteAssignment {
         if(stmt instanceof Ast.ExpressionStmt expressionStmt)
             return expression(expressionStmt.value(),next,targets.throwing);
         if(stmt instanceof Ast.SuperCall call)return arguments(call.arguments(),next,targets.throwing);
+        if(stmt instanceof Ast.ThisCall call)return arguments(call.arguments(),next,targets.throwing);
         if(stmt instanceof Ast.IndexAssign assign) {
             Node value=expression(assign.value,next,targets.throwing);
             return expression(assign.receiver,expression(assign.index,value,targets.throwing),targets.throwing);
@@ -180,6 +200,8 @@ public final class DefiniteAssignment {
             return next;
         }
         if(expr instanceof Ast.Unary un)return expression(un.value,next,throwing);
+        if(expr instanceof Ast.TypeTest test)return expression(test.value,next,throwing);
+        if(expr instanceof Ast.TypeCast cast)return expression(cast.value,next,throwing);
         if(expr instanceof Ast.Binary binary) {
             if(java.util.Set.of("&&","||","и","или","??").contains(binary.operator)) {
                 Node right=expression(binary.right,next,throwing);
@@ -204,6 +226,43 @@ public final class DefiniteAssignment {
         if(expr instanceof Ast.ListLiteral list) {
             for(int i=list.items.size()-1;i>=0;i--)
                 next=expression(list.items.get(i),next,throwing);
+        }
+        if(expr instanceof Ast.WhenExpr when) {
+            Targets branchTargets=new Targets(throwing,throwing,null,null);
+            Node fallthrough=next;
+            for(int i=when.cases.size()-1;i>=0;i--) {
+                Ast.WhenCase c=when.cases.get(i);
+                Node body=c.exprBody!=null?expression(c.exprBody,next,throwing):next;
+                if(c.blockBody!=null)body=block(c.blockBody,body,branchTargets);
+                if(c.isElse) {
+                    fallthrough=body;
+                } else {
+                    Node check=select(body,fallthrough);
+                    for(int p=c.patterns.size()-1;p>=0;p--) {
+                        Ast.WhenPattern pat=c.patterns.get(p);
+                        if(!pat.typeCheck && pat.value!=null)
+                            check=expression(pat.value,check,throwing);
+                    }
+                    fallthrough=check;
+                }
+            }
+            return when.subject==null?fallthrough:expression(when.subject,fallthrough,throwing);
+        }
+        if(expr instanceof Ast.AnonymousClass anon) {
+            Node after=node(Action.NONE,null,anon.token,next,throwing);
+            for(int i=anon.captures.size()-1;i>=0;i--)
+                after=node(Action.READ,anon.captures.get(i),anon.token,after);
+            return arguments(anon.superArguments,after,throwing);
+        }
+        if(expr instanceof Ast.MethodRef ref) {
+            Node after=next;
+            if(ref.desugared!=null) {
+                for(int i=ref.desugared.captures.size()-1;i>=0;i--) {
+                    Symbol cap=ref.desugared.captures.get(i);
+                    if(cap!=ref.boundReceiverTemp)after=node(Action.READ,cap,ref.token,after);
+                }
+            }
+            return ref.boundReceiverExpr!=null?expression(ref.boundReceiverExpr,after,throwing):after;
         }
         return next;
     }

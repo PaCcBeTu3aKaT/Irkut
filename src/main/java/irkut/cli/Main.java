@@ -28,8 +28,8 @@ public final class Main {
     private static int execute(String[] args) {
         if(args.length==0 || args[0].equals("--help") || args[0].equals("помощь")) {
             System.out.println("Irkut "+Compiler.VERSION);
-            System.out.println("irk создать <каталог> | очистить <проект> | проверить|собрать|запустить|тестировать <файл.irk|проект> [--project каталог] [--entry файл] [--output каталог] [--classpath пути] [--diagnostics json] [--lang ru|en] [--source-language id] [--language-pack irk-language.toml] [--language-sha256 hex] [--no-opt] [--gradle-classes (Gradle only)] [-- аргументы]");
-            System.out.println("irk форматировать <файл.irk|каталог> [--check|--write]");
+            System.out.println("irkut создать <каталог> | очистить <проект> | проверить|собрать|запустить|тестировать <файл.irk|проект> [--project каталог] [--entry файл] [--output каталог] [--classpath пути] [--module-path пути] [--add-modules модули] [--jvm-arg флаг] [--profile auto|jvm|balanced|performance] [--feature флаг] [--diagnostics json] [--lang ru|en] [--source-language id] [--language-pack irk-language.toml] [--language-sha256 hex] [--no-opt] [--dump-ir=hir|mir|lir] [--gradle-classes (Gradle only)] [-- аргументы]");
+            System.out.println("irkut форматировать <файл.irk|каталог> [--check|--write]");
             System.out.println("English aliases: new, clean, check, build, run, test, format");
             System.out.println("Standalone-проекты: irk.toml, локальные зависимости: irk.lock");
             return 0;
@@ -69,15 +69,21 @@ public final class Main {
         Path output=null;
         String entry=null;
         String classpath=null;
+        String modulePath=null;
+        String addModules=null;
+        List<String> cliJvmArgs=new ArrayList<>();
         boolean outputExplicit=false;
         boolean gradleClasses=false;
         boolean json=false;
         boolean optimize=true;
+        Compiler.IrDumpMode dumpMode=Compiler.IrDumpMode.NONE;
         String target=null;
         String sourceLanguage=null;
         String diagnosticLanguage=null;
         String languagePackPath=null;
         String languageSha256=null;
+        String cliProfile=null;
+        List<String> cliFeatures=new ArrayList<>();
         List<String> applicationArguments=new ArrayList<>();
         for(int i=1;i<args.length;i++) {
             String arg=args[i];
@@ -103,11 +109,28 @@ public final class Main {
                     if(++i>=args.length)return usageError("После --classpath ожидаются JAR или каталоги");
                     classpath=args[i];
                 }
+                case "--module-path","--mp" -> {
+                    if(++i>=args.length)return usageError("После --module-path ожидаются пути к модулям");
+                    modulePath=args[i];
+                }
+                case "--add-modules" -> {
+                    if(++i>=args.length)return usageError("После --add-modules ожидается список модулей");
+                    addModules=args[i];
+                }
+                case "--jvm-arg" -> {
+                    if(++i>=args.length)return usageError("После --jvm-arg ожидается аргумент JVM");
+                    cliJvmArgs.add(args[i]);
+                }
                 case "--target" -> {
                     if(++i>=args.length)return usageError("После --target ожидается цель");
                     target=args[i];
                 }
                 case "--no-opt" -> optimize=false;
+                case "--dump-ir" -> {
+                    if(++i>=args.length)return usageError("После --dump-ir ожидается hir, mir или lir");
+                    dumpMode=parseDumpMode(args[i]);
+                    if(dumpMode==null)return usageError("Поддерживается --dump-ir=hir|mir|lir");
+                }
                 case "--gradle-classes" -> gradleClasses=true;
                 case "--source-language" -> {
                     if(++i>=args.length)return usageError("После --source-language ожидается id локали");
@@ -125,13 +148,30 @@ public final class Main {
                     if(++i>=args.length)return usageError("После --language-sha256 ожидается контрольная сумма");
                     languageSha256=args[i];
                 }
+                case "--profile" -> {
+                    if(++i>=args.length)return usageError("После --profile ожидается профиль исполнения");
+                    cliProfile=args[i];
+                }
+                case "--feature" -> {
+                    if(++i>=args.length)return usageError("После --feature ожидается имя флага");
+                    cliFeatures.add(args[i]);
+                }
                 case "--diagnostics" -> {
                     if(++i>=args.length || !args[i].equals("json"))return usageError("Поддерживается --diagnostics json");
                     json=true;
                 }
                 default -> {
-                    if(arg.startsWith("--") || positional!=null)return usageError("Неизвестный параметр: "+arg);
-                    positional=Path.of(arg);
+                    if(arg.startsWith("--dump-ir=")) {
+                        dumpMode=parseDumpMode(arg.substring("--dump-ir=".length()));
+                        if(dumpMode==null)return usageError("Поддерживается --dump-ir=hir|mir|lir");
+                    } else if(arg.startsWith("--profile=")) {
+                        cliProfile=arg.substring("--profile=".length());
+                    } else if(arg.startsWith("--feature=")) {
+                        cliFeatures.add(arg.substring("--feature=".length()));
+                    } else {
+                        if(arg.startsWith("--") || positional!=null)return usageError("Неизвестный параметр: "+arg);
+                        positional=Path.of(arg);
+                    }
                 }
             }
         }
@@ -180,11 +220,52 @@ public final class Main {
                 dependencies.add(resolved);
             }
             if(config!=null && classpath==null)dependencies.addAll(config.dependencies());
+
+            String effectiveModulePath = modulePath != null ? modulePath : (config != null ? config.modulePath() : null);
+            String effectiveAddModules = addModules != null ? addModules : (config != null ? config.addModules() : null);
+            List<String> effectiveJvmArgs = new ArrayList<>();
+            if (config != null && config.jvmArgs() != null) effectiveJvmArgs.addAll(config.jvmArgs());
+            effectiveJvmArgs.addAll(cliJvmArgs);
+
+            List<Path> resolvedModuleEntries = new ArrayList<>();
+            List<Path> compileLoaderEntries = new ArrayList<>(dependencies);
+            if (effectiveModulePath != null && !effectiveModulePath.isBlank()) {
+                Path baseRoot = config != null ? config.root() : Path.of(".").toAbsolutePath().normalize();
+                for (String rawEntry : effectiveModulePath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                    if (rawEntry.isBlank()) continue;
+                    Path p = Path.of(rawEntry);
+                    if (!p.isAbsolute()) p = baseRoot.resolve(p);
+                    p = p.toAbsolutePath().normalize();
+                    if (!Files.exists(p)) throw new IOException("Путь модулей отсутствует: " + p);
+                    resolvedModuleEntries.add(p);
+                    if (Files.isDirectory(p)) {
+                        try (var stream = Files.list(p)) {
+                            List<Path> jars = stream.filter(f -> Files.isRegularFile(f) && f.toString().endsWith(".jar"))
+                                    .sorted().toList();
+                            compileLoaderEntries.addAll(jars);
+                        }
+                        compileLoaderEntries.add(p);
+                    } else {
+                        compileLoaderEntries.add(p);
+                    }
+                }
+            }
+
             List<URL> urls=new ArrayList<>();
-            for(Path dependency:dependencies)urls.add(dependency.toUri().toURL());
+            for(Path dependency:compileLoaderEntries)urls.add(dependency.toUri().toURL());
+            String effectiveProfile = cliProfile != null ? cliProfile : (config != null ? config.executionProfile() : "auto");
+            List<String> effectiveFeatures = new ArrayList<>();
+            if (config != null && config.features() != null) effectiveFeatures.addAll(config.features());
+            ProjectConfig.validateProfileAndFeatures(effectiveProfile, cliFeatures);
+            for (String cf : cliFeatures) {
+                effectiveFeatures.removeIf(f -> ProjectConfig.featureKey(f).equals(ProjectConfig.featureKey(cf)));
+                effectiveFeatures.add(cf);
+            }
+            ProjectConfig.validateProfileAndFeatures(effectiveProfile, effectiveFeatures);
+
             try(URLClassLoader loader=new URLClassLoader(urls.toArray(URL[]::new),Main.class.getClassLoader())) {
-                Compiler compiler=new Compiler(loader,optimize,language);
-                if(command.equals("test"))return ProjectTests.run(input,compiler,dependencies);
+                Compiler compiler=new Compiler(loader,optimize,language,dumpMode,effectiveProfile,effectiveFeatures);
+                if(command.equals("test"))return ProjectTests.run(input,compiler,compileLoaderEntries);
                 boolean library=config!=null && config.kind().equals("library");
                 Compiler.Compiled compiled=compiler.compile(input,Path.of("."),!command.equals("check"),entry,library);
                 Path libraryJar=null;
@@ -214,9 +295,28 @@ public final class Main {
                     run.add("-Dfile.encoding=UTF-8");
                     run.add("-Dstdout.encoding=UTF-8");
                     run.add("-Dstderr.encoding=UTF-8");
+                    if (!resolvedModuleEntries.isEmpty()) {
+                        run.add("--module-path");
+                        StringBuilder mp = new StringBuilder();
+                        for (int k = 0; k < resolvedModuleEntries.size(); k++) {
+                            if (k > 0) mp.append(File.pathSeparator);
+                            mp.append(resolvedModuleEntries.get(k));
+                        }
+                        run.add(mp.toString());
+                    }
+                    if (effectiveAddModules != null && !effectiveAddModules.isBlank()) {
+                        run.add("--add-modules");
+                        run.add(effectiveAddModules);
+                    }
+                    run.addAll(effectiveJvmArgs);
                     run.add("-cp");
                     StringBuilder cp=new StringBuilder(effectiveOutput.toAbsolutePath().normalize().toString());
                     for(Path dependency:dependencies)cp.append(File.pathSeparator).append(dependency);
+                    if (!resolvedModuleEntries.isEmpty() && (effectiveAddModules == null || effectiveAddModules.isBlank())) {
+                        for (Path entryPath : compileLoaderEntries) {
+                            if (!dependencies.contains(entryPath)) cp.append(File.pathSeparator).append(entryPath);
+                        }
+                    }
                     run.add(cp.toString());
                     run.add(compiled.className());
                     run.addAll(applicationArguments);
@@ -293,6 +393,15 @@ public final class Main {
             int offset=Math.max(0,Math.min(error.column-1,line.codePointCount(0,line.length())));
             System.err.println("  "+" ".repeat(Math.min(offset,200))+"^");
         } catch(IOException | IllegalArgumentException ignored) {}
+    }
+
+    private static Compiler.IrDumpMode parseDumpMode(String raw) {
+        return switch(raw.toLowerCase(java.util.Locale.ROOT)) {
+            case "hir" -> Compiler.IrDumpMode.HIR;
+            case "mir" -> Compiler.IrDumpMode.MIR;
+            case "lir" -> Compiler.IrDumpMode.LIR;
+            default -> null;
+        };
     }
 
     private static int usageError(String message) {System.err.println(message);return 2;}

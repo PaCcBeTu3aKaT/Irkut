@@ -1,3 +1,10 @@
 #!/usr/bin/env bash
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec "$ROOT/irk" "$@"
+export LANG="${LANG:-C.UTF-8}"
+export LC_CTYPE="${LC_CTYPE:-C.UTF-8}"
+if [ ! -f "$ROOT/dist/irkut-compiler.jar" ]; then
+  echo "Не найден dist/irkut-compiler.jar. Архив повреждён или распакован не полностью." >&2
+  exit 1
+fi
+exec java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -jar "$ROOT/dist/irkut-compiler.jar" "$@"

@@ -42,7 +42,8 @@ public final class ScalarNullablePlan {
         return new Result(Map.copyOf(shadows),List.copyOf(extra),slot);
     }
     private static boolean candidate(Type type){
-        return type==Type.NINT||type==Type.NLONG||type==Type.NFLOAT||
+        return type==Type.NBYTE||type==Type.NSHORT||type==Type.NCHAR||
+               type==Type.NINT||type==Type.NLONG||type==Type.NFLOAT||
                type==Type.NDOUBLE||type==Type.NBOOL;
     }
     private static void gather(List<Ast.Stmt> body,IdentityHashMap<Symbol,Ast.Var> candidates,Set<Symbol> excluded){
@@ -53,6 +54,11 @@ public final class ScalarNullablePlan {
                 candidates.put(var.symbol,var);
             walkExpressions(stmt,expr->{
                 if(expr instanceof Ast.Lambda lambda)excluded.addAll(lambda.captures);
+                if(expr instanceof Ast.AnonymousClass anon)excluded.addAll(anon.captures);
+                if(expr instanceof Ast.MethodRef ref && ref.desugared!=null)excluded.addAll(ref.desugared.captures);
+                if(expr instanceof Ast.WhenExpr when) {
+                    for(Ast.WhenCase c:when.cases)if(c.blockBody!=null)gather(c.blockBody.statements(),candidates,excluded);
+                }
                 if(expr instanceof Ast.Name name && name.symbol!=null) {
                     if(name.symbol.flowSource!=null)excluded.add(name.symbol.flowSource);
                     if(name.symbol.narrowedFromNullable)excluded.add(name.symbol);
@@ -61,6 +67,7 @@ public final class ScalarNullablePlan {
             if(stmt instanceof Ast.Block b)gather(b.statements(),candidates,excluded);
             else if(stmt instanceof Ast.If c){gather(c.thenBlock().statements(),candidates,excluded);
                 if(c.elseBlock()!=null)gather(c.elseBlock().statements(),candidates,excluded);}
+            else if(stmt instanceof Ast.WhenStmt w){for(Ast.WhenCase c:w.cases)if(c.blockBody!=null)gather(c.blockBody.statements(),candidates,excluded);}
             else if(stmt instanceof Ast.While l)gather(l.body().statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForEach l)gather(l.body.statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForRange l)gather(l.body.statements(),candidates,excluded);
@@ -74,9 +81,15 @@ public final class ScalarNullablePlan {
             if(stmt instanceof Ast.Assign a && a.symbol!=null && candidates.containsKey(a.symbol)
                     && (!a.operator.equals("=") || a.value.type!=a.symbol.type.base()))
                 excluded.add(a.symbol);
+            walkExpressions(stmt,expr->{
+                if(expr instanceof Ast.WhenExpr when) {
+                    for(Ast.WhenCase c:when.cases)if(c.blockBody!=null)validate(c.blockBody.statements(),candidates,excluded);
+                }
+            });
             if(stmt instanceof Ast.Block b)validate(b.statements(),candidates,excluded);
             else if(stmt instanceof Ast.If c){validate(c.thenBlock().statements(),candidates,excluded);
                 if(c.elseBlock()!=null)validate(c.elseBlock().statements(),candidates,excluded);}
+            else if(stmt instanceof Ast.WhenStmt w){for(Ast.WhenCase c:w.cases)if(c.blockBody!=null)validate(c.blockBody.statements(),candidates,excluded);}
             else if(stmt instanceof Ast.While l)validate(l.body().statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForEach l)validate(l.body.statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForRange l)validate(l.body.statements(),candidates,excluded);
@@ -97,14 +110,21 @@ public final class ScalarNullablePlan {
             else if(stmt instanceof Ast.Throw t)check.accept(t.value());
             else if(stmt instanceof Ast.Print p){check.accept(p.value());check.accept(p.end());}
             else if(stmt instanceof Ast.If i)check.accept(i.condition());
+            else if(stmt instanceof Ast.WhenStmt w){
+                check.accept(w.subject);
+                for(Ast.WhenCase c:w.cases)for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)check.accept(pat.value);
+            }
             else if(stmt instanceof Ast.While w)check.accept(w.condition());
             else if(stmt instanceof Ast.ForEach f)check.accept(f.collection);
             else if(stmt instanceof Ast.ForRange f){check.accept(f.first);check.accept(f.last);}
             else if(stmt instanceof Ast.MemberAssign a){check.accept(a.member);check.accept(a.value);}
             else if(stmt instanceof Ast.IndexAssign a){check.accept(a.receiver);check.accept(a.index);check.accept(a.value);}
+            else if(stmt instanceof Ast.ThisCall tc){for(Ast.Argument a:tc.arguments())check.accept(a.value());}
+            else if(stmt instanceof Ast.SuperCall sc){for(Ast.Argument a:sc.arguments())check.accept(a.value());}
             if(stmt instanceof Ast.Block b)validateUses(b.statements(),candidates,excluded);
             else if(stmt instanceof Ast.If c){validateUses(c.thenBlock().statements(),candidates,excluded);
                 if(c.elseBlock()!=null)validateUses(c.elseBlock().statements(),candidates,excluded);}
+            else if(stmt instanceof Ast.WhenStmt w){for(Ast.WhenCase c:w.cases)if(c.blockBody!=null)validateUses(c.blockBody.statements(),candidates,excluded);}
             else if(stmt instanceof Ast.While l)validateUses(l.body().statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForEach l)validateUses(l.body.statements(),candidates,excluded);
             else if(stmt instanceof Ast.ForRange l)validateUses(l.body.statements(),candidates,excluded);
@@ -125,11 +145,23 @@ public final class ScalarNullablePlan {
             checkUsage(b.left,directLeft,candidates,excluded);
             checkUsage(b.right,false,candidates,excluded);
         } else if(e instanceof Ast.Unary u)checkUsage(u.value,false,candidates,excluded);
+        else if(e instanceof Ast.TypeTest t)checkUsage(t.value,false,candidates,excluded);
+        else if(e instanceof Ast.TypeCast c)checkUsage(c.value,false,candidates,excluded);
         else if(e instanceof Ast.Member m)checkUsage(m.object,false,candidates,excluded);
         else if(e instanceof Ast.MethodCall c){checkUsage(c.object,false,candidates,excluded);
             for(Ast.Argument a:c.arguments)checkUsage(a.value(),false,candidates,excluded);}
         else if(e instanceof Ast.Call c){for(Ast.Argument a:c.arguments)checkUsage(a.value(),false,candidates,excluded);}
         else if(e instanceof Ast.NewObject c){for(Ast.Argument a:c.arguments)checkUsage(a.value(),false,candidates,excluded);}
+        else if(e instanceof Ast.AnonymousClass anon){for(Ast.Argument a:anon.superArguments)checkUsage(a.value(),false,candidates,excluded);}
+        else if(e instanceof Ast.MethodRef ref){if(ref.boundReceiverExpr!=null)checkUsage(ref.boundReceiverExpr,false,candidates,excluded);}
+        else if(e instanceof Ast.WhenExpr when){
+            checkUsage(when.subject,false,candidates,excluded);
+            for(Ast.WhenCase c:when.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)checkUsage(pat.value,false,candidates,excluded);
+                if(c.blockBody!=null)validateUses(c.blockBody.statements(),candidates,excluded);
+                checkUsage(c.exprBody,false,candidates,excluded);
+            }
+        }
         else if(e instanceof Ast.ListLiteral c){for(Ast.Expr a:c.items)checkUsage(a,false,candidates,excluded);}
         else if(e instanceof Ast.Interpolated c){for(Ast.Expr a:c.parts)checkUsage(a,false,candidates,excluded);}
     }
@@ -141,21 +173,38 @@ public final class ScalarNullablePlan {
         else if(stmt instanceof Ast.Throw t)walk(t.value(),action);
         else if(stmt instanceof Ast.Print p){walk(p.value(),action);walk(p.end(),action);}
         else if(stmt instanceof Ast.If i)walk(i.condition(),action);
+        else if(stmt instanceof Ast.WhenStmt w){
+            walk(w.subject,action);
+            for(Ast.WhenCase c:w.cases)for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)walk(pat.value,action);
+        }
         else if(stmt instanceof Ast.While w)walk(w.condition(),action);
         else if(stmt instanceof Ast.ForRange f){walk(f.first,action);walk(f.last,action);}
         else if(stmt instanceof Ast.ForEach f)walk(f.collection,action);
         else if(stmt instanceof Ast.MemberAssign a){walk(a.member,action);walk(a.value,action);}
         else if(stmt instanceof Ast.IndexAssign a){walk(a.receiver,action);walk(a.index,action);walk(a.value,action);}
+        else if(stmt instanceof Ast.ThisCall tc){for(Ast.Argument a:tc.arguments())walk(a.value(),action);}
+        else if(stmt instanceof Ast.SuperCall sc){for(Ast.Argument a:sc.arguments())walk(a.value(),action);}
     }
     private static void walk(Ast.Expr e,java.util.function.Consumer<Ast.Expr> action){
         if(e==null)return;
         action.accept(e);
         if(e instanceof Ast.Binary b){walk(b.left,action);walk(b.right,action);}
         else if(e instanceof Ast.Unary u)walk(u.value,action);
+        else if(e instanceof Ast.TypeTest t)walk(t.value,action);
+        else if(e instanceof Ast.TypeCast c)walk(c.value,action);
         else if(e instanceof Ast.Member m)walk(m.object,action);
         else if(e instanceof Ast.MethodCall c){walk(c.object,action);for(Ast.Argument arg:c.arguments)walk(arg.value(),action);}
         else if(e instanceof Ast.Call c){for(Ast.Argument arg:c.arguments)walk(arg.value(),action);}
         else if(e instanceof Ast.NewObject c){for(Ast.Argument arg:c.arguments)walk(arg.value(),action);}
+        else if(e instanceof Ast.AnonymousClass anon){for(Ast.Argument arg:anon.superArguments)walk(arg.value(),action);}
+        else if(e instanceof Ast.MethodRef ref){if(ref.boundReceiverExpr!=null)walk(ref.boundReceiverExpr,action);}
+        else if(e instanceof Ast.WhenExpr when){
+            walk(when.subject,action);
+            for(Ast.WhenCase c:when.cases){
+                for(Ast.WhenPattern pat:c.patterns)if(!pat.typeCheck)walk(pat.value,action);
+                walk(c.exprBody,action);
+            }
+        }
         else if(e instanceof Ast.ListLiteral l){for(Ast.Expr item:l.items)walk(item,action);}
         else if(e instanceof Ast.Interpolated l){for(Ast.Expr item:l.parts)walk(item,action);}
         // Lambda bodies have a different local-variable frame.

@@ -9,21 +9,26 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 
 public final class SemanticAnalyzer {
     public enum Type {
-        INT("I", 1), LONG("J", 2), FLOAT("F", 1), DOUBLE("D", 2), STRING("Ljava/lang/String;", 1), BOOL("Z", 1), FUNCTION("Ljava/util/function/IntUnaryOperator;", 1), OBJECT("Ljava/lang/Object;", 1), VOID("V", 0),
-        NULL("Ljava/lang/Object;", 1), NINT("Ljava/lang/Integer;",1), NLONG("Ljava/lang/Long;",1), NFLOAT("Ljava/lang/Float;",1),
+        BYTE("B", 1), SHORT("S", 1), CHAR("C", 1), INT("I", 1), LONG("J", 2), FLOAT("F", 1), DOUBLE("D", 2), STRING("Ljava/lang/String;", 1), BOOL("Z", 1), FUNCTION("Ljava/util/function/IntUnaryOperator;", 1), OBJECT("Ljava/lang/Object;", 1), VOID("V", 0),
+        NULL("Ljava/lang/Object;", 1), NBYTE("Ljava/lang/Byte;", 1), NSHORT("Ljava/lang/Short;", 1), NCHAR("Ljava/lang/Character;", 1),
+        NINT("Ljava/lang/Integer;",1), NLONG("Ljava/lang/Long;",1), NFLOAT("Ljava/lang/Float;",1),
         NDOUBLE("Ljava/lang/Double;",1), NBOOL("Ljava/lang/Boolean;",1),
         NSTRING("Ljava/lang/String;",1), NOBJECT("Ljava/lang/Object;",1), NFUNCTION("Ljava/util/function/IntUnaryOperator;",1);
         public final String descriptor;
         public final int slots;
         Type(String descriptor, int slots) { this.descriptor = descriptor; this.slots = slots; }
-        public boolean numeric() { return this == INT || this == LONG || this == FLOAT || this == DOUBLE; }
-        public boolean nullable() { return this==NINT||this==NLONG||this==NFLOAT||this==NDOUBLE||this==NBOOL||this==NSTRING||this==NOBJECT||this==NFUNCTION; }
+        public boolean numeric() { return this == BYTE || this == SHORT || this == INT || this == LONG || this == FLOAT || this == DOUBLE; }
+        public boolean integral() { return this == BYTE || this == SHORT || this == CHAR || this == INT || this == LONG; }
+        public boolean nullable() { return this==NBYTE||this==NSHORT||this==NCHAR||this==NINT||this==NLONG||this==NFLOAT||this==NDOUBLE||this==NBOOL||this==NSTRING||this==NOBJECT||this==NFUNCTION; }
         public boolean reference() {return this==STRING||this==OBJECT||this==FUNCTION||nullable()||this==NULL;}
-        public Type base() {return switch(this) {case NINT->INT;case NLONG->LONG;case NFLOAT->FLOAT;case NDOUBLE->DOUBLE;case NBOOL->BOOL;case NSTRING->STRING;case NOBJECT->OBJECT;case NFUNCTION->FUNCTION;default->this;};}
-        public Type asNullable() {return switch(this) {case INT->NINT;case LONG->NLONG;case FLOAT->NFLOAT;case DOUBLE->NDOUBLE;case BOOL->NBOOL;case STRING->NSTRING;case OBJECT->NOBJECT;case FUNCTION->NFUNCTION;default->this;};}
+        public Type base() {return switch(this) {case NBYTE->BYTE;case NSHORT->SHORT;case NCHAR->CHAR;case NINT->INT;case NLONG->LONG;case NFLOAT->FLOAT;case NDOUBLE->DOUBLE;case NBOOL->BOOL;case NSTRING->STRING;case NOBJECT->OBJECT;case NFUNCTION->FUNCTION;default->this;};}
+        public Type asNullable() {return switch(this) {case BYTE->NBYTE;case SHORT->NSHORT;case CHAR->NCHAR;case INT->NINT;case LONG->NLONG;case FLOAT->NFLOAT;case DOUBLE->NDOUBLE;case BOOL->NBOOL;case STRING->NSTRING;case OBJECT->NOBJECT;case FUNCTION->NFUNCTION;default->this;};}
     }
 
     public static final class Symbol {
@@ -34,6 +39,7 @@ public final class SemanticAnalyzer {
         public final String className;
         public String genericType;
         public boolean narrowedFromNullable;
+        public boolean narrowedCast;
         public boolean mutableCapture;
         public boolean declaredUninitialized;
         public Symbol flowSource;
@@ -109,20 +115,27 @@ public final class SemanticAnalyzer {
             this.protectedAccess=syntax.protectedAccess;this.staticMember=syntax.staticMember;
         }
     }
+    public record EnumEntryInit(Ast.EnumEntry entry, FunctionSymbol constructor, irkut.ir.InvocationPlan invocation) {}
     public static final class ClassSymbol {
         public final Ast.Klass syntax;
         public final java.util.Map<String, FieldSymbol> fields = new java.util.LinkedHashMap<>();
         public final java.util.Map<String, List<FunctionSymbol>> methods = new java.util.LinkedHashMap<>();
         public FunctionSymbol constructor;
+        public final List<FunctionSymbol> constructors = new ArrayList<>();
+        public final List<EnumEntryInit> enumEntryInits = new ArrayList<>();
         public ClassSymbol parent;
-        public Class<?> externalParent;
+        public JavaInterop.JavaType externalParent;
         public JavaInterop.ResolvedConstructor externalSuperConstructor;
-        public final List<Class<?>> externalInterfaces = new ArrayList<>();
+        public final List<JavaInterop.JavaType> externalInterfaces = new ArrayList<>();
         public final List<ClassSymbol> interfaces = new ArrayList<>();
         public final List<Bridge> bridges = new ArrayList<>();
         public final List<Ast.Lambda> lambdas = new ArrayList<>();
         public final List<Symbol> instanceInitializerTemps = new ArrayList<>();
         public final List<Symbol> staticInitializerTemps = new ArrayList<>();
+        public List<Symbol> anonymousCaptures = List.of();
+        public FunctionSymbol anonymousSuperCtor;
+        public boolean anonymousSuperHasOmissions;
+        public JavaInterop.ResolvedConstructor anonymousJavaSuperCtor;
         public ClassSymbol(Ast.Klass syntax) { this.syntax = syntax; }
     }
     public record Bridge(FunctionSymbol implementation,FunctionSymbol erased) {}
@@ -163,7 +176,9 @@ public final class SemanticAnalyzer {
         if(name.endsWith("[]")) {
             String element=canonicalClass(name.substring(0,name.length()-2),token);
             if(element==null)return null;
+            if(element.startsWith("["))return "["+element;
             return switch(element) {
+                case "байт" -> "[B";case "целое16" -> "[S";case "символ" -> "[C";
                 case "целое32" -> "[I";case "целое64" -> "[J";
                 case "дробное32" -> "[F";case "дробное64" -> "[D";
                 case "логическое" -> "[Z";
@@ -171,13 +186,13 @@ public final class SemanticAnalyzer {
             };
         }
         if(name.startsWith("["))return name;
-        if(java.util.Set.of("целое32","целое64","дробное32","дробное64","логическое").contains(name))return name;
+        if(java.util.Set.of("байт","целое16","символ","целое32","целое64","дробное32","дробное64","логическое").contains(name))return name;
         if(name.equals("строка"))return "java.lang.String";
         name=GenericTypes.raw(name);
         if(typeVariable(name))return erasedBound(name,token);
         ClassSymbol cls=ownClass(name,token);
         if(cls!=null)return cls.syntax.name;
-        Class<?> external=javaClass(name,token);
+        JavaInterop.JavaType external=javaClass(name,token);
         return external==null?name:external.getName();
     }
     private ClassSymbol ownClass(String name, Token token) {
@@ -207,12 +222,17 @@ public final class SemanticAnalyzer {
         }
         return cls;
     }
-    private Class<?> javaClass(String name, Token token) {
+    private JavaInterop.JavaType javaClass(String name, Token token) {
         try {
-            Class<?> found=interop.resolve(GenericTypes.raw(name), importsNow());
-            if(found!=null && !java.lang.reflect.Modifier.isPublic(found.getModifiers()) &&
+            JavaInterop.JavaType found=interop.resolve(GenericTypes.raw(name), importsNow());
+            if(found!=null && (found.getModifiers() & 0x0001) == 0 &&
                     !found.getPackageName().equals(moduleNow()))
                 fail(token,"ИРК-ДОСТ-0002","Недоступный из другого JVM-пакета класс: "+found.getName());
+            if (found != null) {
+                var metadata = interop.readIrkutMetadata(found.getName());
+                if (metadata.isPresent() && metadata.get().moduleInternal() && !metadata.get().module().equals(moduleNow()))
+                    fail(token,"ИРК-ДОСТ-0002","Внутренний класс другого модуля: "+found.getName());
+            }
             return found;
         } catch (IllegalArgumentException exc) { fail(token, "ИРК-ИМЯ-0003", exc.getMessage()); return null; }
     }
@@ -229,6 +249,7 @@ public final class SemanticAnalyzer {
     private FunctionSymbol currentFunction;
     private ClassSymbol currentClass;
     private final Map<String, ClassSymbol> classes = new java.util.LinkedHashMap<>();
+    private int anonClassSeq;
     private List<Type> returnTypes;
     private boolean hasCleanup;
     private java.util.List<String> returnClasses;
@@ -251,7 +272,7 @@ public final class SemanticAnalyzer {
         if(declared==null)return "java.lang.Object";
         ClassSymbol own=ownClassSilent(declared);
         if(own!=null)return own.syntax.name;
-        Class<?> external=javaClass(declared,token);
+        JavaInterop.JavaType external=javaClass(declared,token);
         if(external==null)fail(token,"ИРК-ОБОБ-0004","Неизвестная граница типа: "+declared);
         return external.getName();
     }
@@ -262,24 +283,27 @@ public final class SemanticAnalyzer {
             if(bound==null)continue;
             GenericTypes.Reference ref=GenericTypes.parse(bound);
             if(ref.nullable() || !ref.args().isEmpty() || parameters.contains(ref.name())
-                    || java.util.Set.of("целое32","целое64","дробное64","логическое","ничего").contains(ref.name()))
+                    || java.util.Set.of("байт","целое16","символ","целое32","целое64","дробное32","дробное64","логическое","ничего").contains(ref.name()))
                 fail(token,"ИРК-ОБОБ-0004","Граница должна быть именем ссылочного класса или интерфейса: "+bound);
             ClassSymbol own=ownClassSilent(ref.name());
-            Class<?> java=javaClass(ref.name(),token);
+            JavaInterop.JavaType java=javaClass(ref.name(),token);
             if(own==null && java==null)
                 fail(token,"ИРК-ОБОБ-0004","Неизвестная граница типа: "+bound);
             resolved.put(name,own==null?java.getName():own.syntax.name);
         }
         return java.util.Map.copyOf(resolved);
     }
-    private Class<?> boxedArgument(String canonical,Token token) {
+    private JavaInterop.JavaType boxedArgument(String canonical,Token token) {
         return switch(canonical) {
-            case "целое32" -> Integer.class;
-            case "целое64" -> Long.class;
-            case "дробное64" -> Double.class;
-            case "дробное32" -> Float.class;
-            case "логическое" -> Boolean.class;
-            case "строка" -> String.class;
+            case "байт" -> interop.load("java.lang.Byte");
+            case "целое16" -> interop.load("java.lang.Short");
+            case "символ" -> interop.load("java.lang.Character");
+            case "целое32" -> interop.load("java.lang.Integer");
+            case "целое64" -> interop.load("java.lang.Long");
+            case "дробное64" -> interop.load("java.lang.Double");
+            case "дробное32" -> interop.load("java.lang.Float");
+            case "логическое" -> interop.load("java.lang.Boolean");
+            case "строка" -> interop.load("java.lang.String");
             default -> javaClass(GenericTypes.raw(canonical),token);
         };
     }
@@ -297,9 +321,9 @@ public final class SemanticAnalyzer {
         if(ownBound!=null) {
             return ownValue!=null && isSubclass(ownValue,ownBound.syntax.name,new java.util.HashSet<>());
         }
-        Class<?> expectedClass=javaClass(bound,token);
-        Class<?> actualClass=boxedArgument(source,token);
-        return expectedClass!=null && actualClass!=null && expectedClass.isAssignableFrom(actualClass);
+        JavaInterop.JavaType expectedClass=javaClass(bound,token);
+        JavaInterop.JavaType actualClass=boxedArgument(source,token);
+        return expectedClass!=null && actualClass!=null && interop.isAssignable(expectedClass,actualClass);
     }
     private boolean satisfiesBounds(List<String> params,java.util.Map<String,String> constraints,
                                     java.util.Map<String,String> bindings,Token token) {
@@ -370,7 +394,7 @@ public final class SemanticAnalyzer {
     }
     private void registerBridge(ClassSymbol cls,FunctionSymbol concrete,FunctionSymbol erased) {
         if(concrete.staticMember || erased.staticMember)return;
-        for(Bridge b:cls.bridges)if(signature(b.erased()).equals(signature(erased)))return;
+        for(Bridge b:cls.bridges)if(b.erased().syntax.name.equals(erased.syntax.name) && exactMethodDescriptor(b.erased()).equals(exactMethodDescriptor(erased)))return;
         cls.bridges.add(new Bridge(concrete,erased));
     }
     private int nextSlot = 1;
@@ -422,11 +446,120 @@ public final class SemanticAnalyzer {
         }
         return found;
     }
+    private JavaInterop.JavaType javaClassReceiver(Ast.Expr receiver) {
+        Ast.Name root=classReceiverRoot(receiver);
+        if(root==null || lookupIfPresent(root.name)!=null ||
+           (currentClass!=null && resolveField(currentClass,root.name)!=null))return null;
+        String text=classReceiverText(receiver);
+        if(text==null)return null;
+        JavaInterop.JavaType found=javaClass(text,receiver.token);
+        if(found!=null) {
+            receiver.type=Type.OBJECT;receiver.className=found.getName();
+            if(receiver instanceof Ast.Name name)name.javaClass=found.getName();
+        }
+        return found;
+    }
+    private String arrayClassInternal(String typeName, Token token) {
+        if (typeName.endsWith("[]")) {
+            String elem = typeName.substring(0, typeName.length() - 2);
+            if (elem.endsWith("[]")) return "[" + arrayClassInternal(elem, token);
+            return switch (elem) {
+                case "байт" -> "[B";
+                case "целое16" -> "[S";
+                case "символ" -> "[C";
+                case "целое32" -> "[I";
+                case "целое64" -> "[J";
+                case "дробное32" -> "[F";
+                case "дробное64" -> "[D";
+                case "логическое" -> "[Z";
+                case "строка" -> "[Ljava/lang/String;";
+                default -> {
+                    ClassSymbol own = ownClass(elem, token);
+                    if (own != null) {
+                        String internal = (own.syntax.module.isEmpty() ? "" : own.syntax.module.replace('.', '/') + "/") + own.syntax.name;
+                        yield "[L" + internal + ";";
+                    }
+                    JavaInterop.JavaType ext = javaClass(elem, token);
+                    if (ext == null) fail(token, "ИРК-ТИП-0601", "Неизвестный тип в литерале класса: " + typeName);
+                    yield "[L" + ext.getName().replace('.', '/') + ";";
+                }
+            };
+        }
+        return null;
+    }
+    private Type resolveClassLiteral(String typeName, Token token, Ast.Expr target) {
+        String primOwner = switch (typeName) {
+            case "байт" -> "java/lang/Byte";
+            case "целое16" -> "java/lang/Short";
+            case "символ" -> "java/lang/Character";
+            case "целое32" -> "java/lang/Integer";
+            case "целое64" -> "java/lang/Long";
+            case "дробное32" -> "java/lang/Float";
+            case "дробное64" -> "java/lang/Double";
+            case "логическое" -> "java/lang/Boolean";
+            case "ничего" -> "java/lang/Void";
+            default -> null;
+        };
+        String jvmInternal = null;
+        String genericArg = null;
+        if (primOwner != null) {
+            genericArg = primOwner.replace('/', '.');
+        } else if (typeName.equals("строка")) {
+            jvmInternal = "java/lang/String";
+            genericArg = "java.lang.String";
+        } else if (typeName.endsWith("[]")) {
+            jvmInternal = arrayClassInternal(typeName, token);
+            genericArg = jvmInternal.replace('/', '.');
+        } else {
+            ClassSymbol own = ownClass(typeName, token);
+            if (own != null) {
+                jvmInternal = (own.syntax.module.isEmpty() ? "" : own.syntax.module.replace('.', '/') + "/") + own.syntax.name;
+                genericArg = own.syntax.name;
+            } else {
+                JavaInterop.JavaType ext = javaClass(typeName, token);
+                if (ext == null) fail(token, "ИРК-ТИП-0601", "Неизвестный тип в литерале класса: " + typeName);
+                jvmInternal = ext.getName().replace('.', '/');
+                genericArg = ext.getName();
+            }
+        }
+        if (target instanceof Ast.ClassLiteral cls) {
+            cls.jvmInternal = jvmInternal;
+            cls.primitiveOwner = primOwner;
+        } else if (target instanceof Ast.Member mem) {
+            mem.classLiteralJvm = jvmInternal;
+            mem.primitiveClassOwner = primOwner;
+        }
+        target.type = Type.OBJECT;
+        target.className = "java.lang.Class";
+        target.genericType = genericArg == null ? null : "java.lang.Class<" + genericArg + ">";
+        target.platformNullable = false;
+        return Type.OBJECT;
+    }
 
     private int loopDepth;
 
     public SemanticAnalyzer(String file) { this(file, Thread.currentThread().getContextClassLoader()); }
-    public SemanticAnalyzer(String file, ClassLoader loader) { this.file = file; this.interop = new JavaInterop(loader); }
+    public SemanticAnalyzer(String file, ClassLoader loader) { this(file, loader, false); }
+    public SemanticAnalyzer(String file, ClassLoader loader, boolean strictMetadata) {
+        this.file = file;
+        this.interop = new JavaInterop(loader, strictMetadata);
+        this.interop.setSourceSubtypeChecker((javaParam, irkutClassName) -> isSourceAssignableToJava(irkutClassName, javaParam));
+    }
+    private boolean isSourceAssignableToJava(String irkutClassName, JavaInterop.JavaType javaParam) {
+        if (irkutClassName == null) return false;
+        ClassSymbol cls = ownClassSilent(irkutClassName);
+        while (cls != null) {
+            if (cls.externalParent != null && interop.isAssignable(javaParam, cls.externalParent)) return true;
+            for (JavaInterop.JavaType extIface : cls.externalInterfaces) {
+                if (interop.isAssignable(javaParam, extIface)) return true;
+            }
+            for (ClassSymbol iface : cls.interfaces) {
+                if (isSourceAssignableToJava(iface.syntax.name, javaParam)) return true;
+            }
+            cls = cls.parent;
+        }
+        return false;
+    }
 
     public Result analyze(Ast.Program program) {
         entryModule = program.module();
@@ -447,8 +580,20 @@ public final class SemanticAnalyzer {
             currentClass = cls;
             if (cls.syntax.interfaceType && cls.syntax.methods.stream().anyMatch(m->m.staticMember))
                 fail(cls.syntax.token,"ИРК-РЕАЛ-0001","Общие методы интерфейса пока не поддерживаются");
-            if (cls.syntax.interfaceType && (!cls.syntax.fields.isEmpty() || cls.syntax.constructor!=null))
+            if (cls.syntax.interfaceType && (!cls.syntax.fields.isEmpty() || !cls.syntax.constructors.isEmpty()))
                 fail(cls.syntax.token,"ИРК-ООП-0001","Интерфейс не может содержать поля или конструкторы в текущем профиле");
+            if (cls.syntax.enumType) {
+                cls.externalParent = interop.load("java.lang.Enum");
+                for (Ast.EnumEntry entry : cls.syntax.enumEntries) {
+                    Ast.Field synthField = new Ast.Field(entry.token(), entry.name(), false, false, cls.syntax.name, null);
+                    synthField.publicAccess = true;
+                    synthField.staticMember = true;
+                    FieldSymbol sym = new FieldSymbol(cls.syntax.name, synthField, Type.OBJECT, cls.syntax.name);
+                    if (cls.fields.putIfAbsent(entry.name(), sym) != null)
+                        fail(entry.token(), "ИРК-ИМЯ-0002", "Повторная константа перечисления: " + entry.name());
+                    synthField.symbol = sym;
+                }
+            }
             for (Ast.Field field : cls.syntax.fields) {
                 if(field.staticMember && field.init==null && !field.computed())
                     fail(field.token,"ИРК-ИНИЦ-0801","Общее поле требует инициализатор: "+field.name);
@@ -466,11 +611,16 @@ public final class SemanticAnalyzer {
             currentClass = cls;
             for (Ast.Function method : cls.syntax.methods) {
                 method.ownerClass = cls.syntax.name;
-                FunctionSymbol sym = register(method, cls.methods);
+                register(method, cls.methods);
             }
-            if (cls.syntax.constructor != null) {
-                cls.syntax.constructor.ownerClass = cls.syntax.name;
-                cls.constructor = register(cls.syntax.constructor, cls.methods);
+            if (cls.syntax.enumType) {
+                registerEnumSyntheticMethods(cls);
+            }
+            for (Ast.Function ctor : cls.syntax.constructors) {
+                ctor.ownerClass = cls.syntax.name;
+                FunctionSymbol ctorSym = register(ctor, cls.methods);
+                cls.constructors.add(ctorSym);
+                if (cls.constructor == null) cls.constructor = ctorSym;
             }
             checkConstructorInitialization(cls);
             checkAccessorCollisions(cls);
@@ -495,24 +645,37 @@ public final class SemanticAnalyzer {
         for (Ast.Stmt stmt : program.statements()) {
             if (stmt instanceof Ast.Function function) {currentFunction = new FunctionSymbol(function,List.of(),null); register(function, functions); currentFunction=null;}
         }
-        for (FunctionSymbol function : functionOrder) ensureAnalyzed(function);
+        for (int i = 0; i < functionOrder.size(); i++) ensureAnalyzed(functionOrder.get(i));
         validateOverridesAndContracts();
-        for (ClassSymbol cls : classes.values()) {
+        for (ClassSymbol cls : new ArrayList<>(classes.values())) {
+            if (cls.syntax.anonymousType) continue;
             currentClass = cls;
+            if (cls.syntax.enumType) {
+                analyzeEnumEntries(cls);
+            }
             for (Ast.Field field : cls.syntax.fields) {
                 if (field.init == null) continue;
                 initializingStaticField=field.staticMember?field.symbol:null;
                 if(field.init instanceof Ast.ListLiteral list)list.expectedType=field.declaredType;
                 int symbolCountBefore=symbols.size();
-                Type from = expr(field.init);
-                (field.staticMember?cls.staticInitializerTemps:cls.instanceInitializerTemps)
-                        .addAll(symbols.subList(symbolCountBefore,symbols.size()));
-                from=contextualFloatLiteral(field.init,from,field.symbol.type,field.token);
-                if(field.init.platformNullable && !field.symbol.type.nullable())
-                    fail(field.token,"ИРК-NULL-0003","Java platform-значение требует nullable-поле");
-                if (!assignable(from, field.symbol.type) || !classesCompatible(field.init.className, field.symbol.className) || !genericAssignable(field.init,field.symbol.genericType,field.token))
-                    fail(field.token, "ИРК-ТИП-0601", "Несовместимая инициализация поля: " + field.name);
-                initializingStaticField=null;
+                if (!field.staticMember) {
+                    Map<String, Symbol> initScope = new HashMap<>();
+                    initScope.put("это", new Symbol("это", Type.OBJECT, false, 0, cls.syntax.name));
+                    scopes.add(initScope);
+                }
+                try {
+                    Type from = analyzeWithTarget(field.init, field.declaredType, field.token);
+                    (field.staticMember?cls.staticInitializerTemps:cls.instanceInitializerTemps)
+                            .addAll(symbols.subList(symbolCountBefore,symbols.size()));
+                    from=contextualFloatLiteral(field.init,from,field.symbol.type,field.token);
+                    if(field.init.platformNullable && !field.symbol.type.nullable())
+                        fail(field.token,"ИРК-NULL-0003","Java platform-значение требует nullable-поле");
+                    if (!assignable(from, field.symbol.type) || !classesCompatible(field.init.className, field.symbol.className) || !genericAssignable(field.init,field.symbol.genericType,field.token))
+                        fail(field.token, "ИРК-ТИП-0601", "Несовместимая инициализация поля: " + field.name);
+                } finally {
+                    if (!field.staticMember) scopes.removeLast();
+                    initializingStaticField=null;
+                }
             }
             currentClass = null;
         }
@@ -596,8 +759,24 @@ public final class SemanticAnalyzer {
             if(!skipRight)collectStaticUses(bin.right,uses);
         } else if(expression instanceof Ast.Unary unary) {
             collectStaticUses(unary.value,uses);
+        } else if(expression instanceof Ast.TypeTest test) {
+            collectStaticUses(test.value,uses);
+        } else if(expression instanceof Ast.TypeCast cast) {
+            collectStaticUses(cast.value,uses);
+        } else if(expression instanceof Ast.Interpolated formatted) {
+            for(Ast.Expr child:formatted.parts)collectStaticUses(child,uses);
         } else if(expression instanceof Ast.ListLiteral list) {
             for(Ast.Expr child:list.items)collectStaticUses(child,uses);
+        } else if(expression instanceof Ast.WhenExpr when) {
+            collectStaticUses(when.subject, uses);
+            for (Ast.WhenCase c : when.cases) {
+                for (Ast.WhenPattern p : c.patterns) collectStaticUses(p.value, uses);
+                collectStaticUses(c.exprBody, uses);
+            }
+        } else if(expression instanceof Ast.AnonymousClass anon) {
+            for (Ast.Argument arg : anon.superArguments) collectStaticUses(arg.value(), uses);
+        } else if(expression instanceof Ast.MethodRef mref) {
+            collectStaticUses(mref.boundReceiverExpr != null ? mref.boundReceiverExpr : mref.receiver, uses);
         }
     }
 
@@ -631,24 +810,38 @@ public final class SemanticAnalyzer {
         java.util.Set<String> required=new java.util.LinkedHashSet<>();
         for(FieldSymbol field:cls.fields.values()) if(!field.staticMember && field.syntax.init==null && !field.syntax.computed()) required.add(field.name);
         if(required.isEmpty()) return;
-        if(cls.syntax.constructor==null) fail(cls.syntax.token,"ИРК-ИНИЦ-0001","Неизменяемые свойства без начального значения требуют конструктор");
-        java.util.Set<String> assigned=new java.util.LinkedHashSet<>();
-        java.util.List<Ast.Stmt> statements=cls.syntax.constructor.body.statements();
-        boolean initializationPhase=true;
-        for(Ast.Stmt statement:statements) {
-            if(statement instanceof Ast.SuperCall) continue;
-            String fieldName=null;
-            if(statement instanceof Ast.MemberAssign a && a.member.object instanceof Ast.Name name && name.name.equals("это") && a.operator.equals("=")) fieldName=a.member.name;
-            else if(statement instanceof Ast.Assign a && a.operator.equals("=")) fieldName=a.name;
-            if(required.contains(fieldName)) {
-                if(!initializationPhase || !assigned.add(fieldName))
-                    fail(cls.syntax.constructor.token,"ИРК-ИНИЦ-0001","Свойство пусть инициализируется ровно один раз в начале конструктора: "+fieldName);
-            } else initializationPhase=false;
-        }
-        if(!assigned.containsAll(required)) fail(cls.syntax.constructor.token,"ИРК-ИНИЦ-0001","Конструктор не инициализирует свойства: "+required);
-        for(Ast.Stmt statement:statements) {
-            if(nestedWritesRequired(statement,required))
-                fail(cls.syntax.constructor.token,"ИРК-ИНИЦ-0001","Повторная или условная инициализация неизменяемого свойства");
+        if(cls.syntax.constructors.isEmpty()) fail(cls.syntax.token,"ИРК-ИНИЦ-0001","Неизменяемые свойства без начального значения требуют конструктор");
+        for (Ast.Function ctor : cls.syntax.constructors) {
+            Ast.ThisCall thisCall = explicitThis(ctor);
+            java.util.List<Ast.Stmt> statements = ctor.body.statements();
+            if (thisCall != null) {
+                for (Ast.Stmt statement : statements) {
+                    if (statement instanceof Ast.ThisCall) continue;
+                    String fieldName = null;
+                    if (statement instanceof Ast.MemberAssign a && a.member.object instanceof Ast.Name name && name.name.equals("это") && a.operator.equals("=")) fieldName = a.member.name;
+                    else if (statement instanceof Ast.Assign a && a.operator.equals("=")) fieldName = a.name;
+                    if (required.contains(fieldName) || nestedWritesRequired(statement, required))
+                        fail(ctor.token, "ИРК-ИНИЦ-0001", "Делегирующий конструктор с это(...) не может повторно инициализировать свойство пусть");
+                }
+                continue;
+            }
+            java.util.Set<String> assigned = new java.util.LinkedHashSet<>();
+            boolean initializationPhase = true;
+            for (Ast.Stmt statement : statements) {
+                if (statement instanceof Ast.SuperCall) continue;
+                String fieldName = null;
+                if (statement instanceof Ast.MemberAssign a && a.member.object instanceof Ast.Name name && name.name.equals("это") && a.operator.equals("=")) fieldName = a.member.name;
+                else if (statement instanceof Ast.Assign a && a.operator.equals("=")) fieldName = a.name;
+                if (required.contains(fieldName)) {
+                    if (!initializationPhase || !assigned.add(fieldName))
+                        fail(ctor.token, "ИРК-ИНИЦ-0001", "Свойство пусть инициализируется ровно один раз в начале конструктора: " + fieldName);
+                } else initializationPhase = false;
+            }
+            if (!assigned.containsAll(required)) fail(ctor.token, "ИРК-ИНИЦ-0001", "Конструктор не инициализирует свойства: " + required);
+            for (Ast.Stmt statement : statements) {
+                if (nestedWritesRequired(statement, required))
+                    fail(ctor.token, "ИРК-ИНИЦ-0001", "Повторная или условная инициализация неизменяемого свойства");
+            }
         }
     }
     private boolean nestedWritesRequired(Ast.Stmt statement,java.util.Set<String> required) {
@@ -657,6 +850,10 @@ public final class SemanticAnalyzer {
         if(statement instanceof Ast.While a) return nestedWritesRequired(a.body(),required);
         if(statement instanceof Ast.ForRange a) return nestedWritesRequired(a.body,required);
         if(statement instanceof Ast.ForEach a) return nestedWritesRequired(a.body,required);
+        if(statement instanceof Ast.WhenStmt a) {
+            for (Ast.WhenCase c : a.cases) if (nestedWritesRequired(c.blockBody, required)) return true;
+            return false;
+        }
         if(statement instanceof Ast.Block a) {
             for(Ast.Stmt child:a.statements()) {
                 if (child instanceof Ast.MemberAssign set && required.contains(set.member.name)) return true;
@@ -676,6 +873,8 @@ public final class SemanticAnalyzer {
             if (literal.value == null) return Type.NULL;
             if (literal.value instanceof String) return Type.STRING;
             if (literal.value instanceof Boolean) return Type.BOOL;
+            if (literal.value instanceof Character) return Type.CHAR;
+            if (literal.value instanceof Float) return Type.FLOAT;
             if (literal.value instanceof Double) return Type.DOUBLE;
             if (literal.value instanceof BigInteger b) return b.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) <= 0 ? Type.INT : Type.LONG;
         }
@@ -722,17 +921,27 @@ public final class SemanticAnalyzer {
         sym.returnClass = returnType != null && returnType.base() == Type.OBJECT ? canonicalClass(function.declaredReturnType,function.token) : null;
         sym.genericReturn=typeSignature(function.declaredReturnType);
         List<FunctionSymbol> candidates = container.computeIfAbsent(function.name, key -> new ArrayList<>());
-        for (FunctionSymbol old : candidates) if (old.parameters.equals(paramTypes)) fail(function.token, "ИРК-ИМЯ-0002", "Повторная сигнатура: " + function.name);
+        String paramKey = exactParamDescriptor(sym);
+        for (FunctionSymbol old : candidates) if (exactParamDescriptor(old).equals(paramKey)) fail(function.token, "ИРК-ИМЯ-0002", "Повторная сигнатура: " + function.name);
         candidates.add(sym); functionOrder.add(sym); function.symbol = sym;
         return sym;
+    }
+    private String exactParamDescriptor(FunctionSymbol function) {
+        StringBuilder b = new StringBuilder("(");
+        for (int i = 0; i < function.parameters.size(); i++) {
+            Type t = function.parameters.get(i);
+            String name = t.base() == Type.OBJECT ? function.syntax.parameters.get(i).resolvedTypeName : null;
+            b.append(jvmDescriptor(t, name));
+        }
+        return b.append(')').toString();
     }
 
     private boolean classesCompatible(String src, String dest) {
         if (src==null || dest==null || dest.equals(src)) return true;
-        Class<?> from=src==null?null:interop.load(src), to=interop.load(dest);
+        JavaInterop.JavaType from=src==null?null:interop.load(src), to=interop.load(dest);
         if(to!=null) {
-            if (from!=null) return to.isAssignableFrom(from);
-            if (to==Object.class) return true;
+            if (from!=null) return interop.isAssignable(to, from);
+            if ("java.lang.Object".equals(to.getName())) return true;
         }
         ClassSymbol cls=ownClassSilent(src);
         if (cls==null) return false;
@@ -750,10 +959,10 @@ public final class SemanticAnalyzer {
     }
     private boolean isSubclass(ClassSymbol cls,String dest,java.util.Set<String> seen) {
         if(cls==null || !seen.add(cls.syntax.name))return false;
-        Class<?> javaDest=interop.load(dest);
+        JavaInterop.JavaType javaDest=interop.load(dest);
         if(javaDest!=null) {
-            if(cls.externalParent!=null && javaDest.isAssignableFrom(cls.externalParent))return true;
-            for(Class<?> implemented:cls.externalInterfaces)if(javaDest.isAssignableFrom(implemented))return true;
+            if(cls.externalParent!=null && interop.isAssignable(javaDest, cls.externalParent))return true;
+            for(JavaInterop.JavaType implemented:cls.externalInterfaces)if(interop.isAssignable(javaDest, implemented))return true;
         }
         if(cls.syntax.name.equals(dest) || (cls.syntax.module+"."+cls.syntax.name).equals(dest))return true;
         if(isSubclass(cls.parent,dest,seen))return true;
@@ -795,9 +1004,9 @@ public final class SemanticAnalyzer {
             if(cls.syntax.parent!=null) {
                 cls.parent=ownClass(GenericTypes.raw(cls.syntax.parent),cls.syntax.token);
                 if(cls.parent==null) {
-                    Class<?> javaParent=javaClass(cls.syntax.parent,cls.syntax.token);
+                    JavaInterop.JavaType javaParent=javaClass(cls.syntax.parent,cls.syntax.token);
                     if(javaParent==null || javaParent.isInterface() || javaParent.isPrimitive() || javaParent.isArray() ||
-                        java.lang.reflect.Modifier.isFinal(javaParent.getModifiers()) || javaParent.isSealed())
+                        (javaParent.getModifiers() & 0x0010) != 0 || javaParent.isSealed())
                         fail(cls.syntax.token,"ИРК-ООП-0001","Недопустимый внешний родитель: "+cls.syntax.parent);
                     cls.externalParent=javaParent;
                 }
@@ -808,7 +1017,7 @@ public final class SemanticAnalyzer {
             for(String name:cls.syntax.interfaces) {
                 ClassSymbol it=ownClass(GenericTypes.raw(name),cls.syntax.token);
                 if(it==null) {
-                    Class<?> javaInterface=javaClass(name,cls.syntax.token);
+                    JavaInterop.JavaType javaInterface=javaClass(name,cls.syntax.token);
                     if(javaInterface==null || !javaInterface.isInterface())
                         fail(cls.syntax.token,"ИРК-ООП-0001","Неизвестный интерфейс: "+name);
                     cls.externalInterfaces.add(javaInterface);
@@ -832,8 +1041,17 @@ public final class SemanticAnalyzer {
         stack.remove(cls.syntax.name);done.add(cls.syntax.name);
     }
     private void validateOverridesAndContracts() {
-        for(ClassSymbol cls:classes.values()) {
-            currentClass=cls;
+        for(ClassSymbol cls:new ArrayList<>(classes.values())) {
+            if (cls.syntax.anonymousType) continue;
+            validateSingleClassContracts(cls);
+        }
+        currentClass=null;
+    }
+    private void validateSingleClassContracts(ClassSymbol cls) {
+        ClassSymbol saved = currentClass;
+        currentClass = cls;
+        try {
+            var javaMethods=externalMethods(cls);
             for(List<FunctionSymbol> methods:cls.methods.values())for(FunctionSymbol method:methods) {
                 if(method.syntax.constructor)continue;
                 if(method.syntax.abstractMethod && !cls.syntax.abstractType)
@@ -846,20 +1064,24 @@ public final class SemanticAnalyzer {
                         if((fn.publicAccess || fn.protectedAccess) && specializedSignature(fn,cls,cls.syntax.token).equals(specializedSignature(method,cls,cls.syntax.token))) inherited.add(fn);
                 for(ClassSymbol it:allInterfaces(cls)) for(FunctionSymbol fn:it.methods.getOrDefault(method.syntax.name,List.of()))
                     if(specializedSignature(fn,cls,cls.syntax.token).equals(specializedSignature(method,cls,cls.syntax.token))) inherited.add(fn);
-                java.lang.reflect.Method javaInherited=externalInheritedMethod(cls,method);
-                if(javaInherited!=null) {
-                    int flags=javaInherited.getModifiers();
-                    if(java.lang.reflect.Modifier.isFinal(flags) || java.lang.reflect.Modifier.isStatic(flags))
+                var javaInherited=javaMethods.stream().filter(v->(v.method().flags().flagsMask() & (0x0040|0x1000))==0 && javaParametersMatch(method,v)).toList();
+                for(JavaMethodView view:javaInherited) {
+                    var candidate=view.method();
+                    int flags=candidate.flags().flagsMask();
+                    if((flags & 0x0010) != 0 || (flags & 0x0008) != 0 || method.staticMember)
                         fail(method.syntax.token,"ИРК-ООП-0002","Нельзя переопределить final/static Java-метод: "+method.syntax.name);
-                    if(java.lang.reflect.Modifier.isPublic(flags) && !method.publicAccess ||
-                       java.lang.reflect.Modifier.isProtected(flags) && !method.publicAccess && !method.protectedAccess)
+                    if((flags & 0x0001) != 0 && !method.publicAccess ||
+                       (flags & 0x0004) != 0 && !method.publicAccess && !method.protectedAccess)
                         fail(method.syntax.token,"ИРК-ДОСТ-0001","Нельзя сузить доступ Java-метода: "+method.syntax.name);
-                    if(!javaMethodDescriptor(javaInherited).equals(exactMethodDescriptor(method)))
-                        fail(method.syntax.token,"ИРК-ООП-0002","Несовместимый JVM-дескриптор Java override: "+method.syntax.name);
+                    if(!javaReturnCompatible(method,view))
+                        fail(method.syntax.token,"ИРК-ООП-0002","Несовместимый результат Java override: "+method.syntax.name);
+                    if(!method.syntax.abstractMethod && !cls.syntax.interfaceType)
+                        registerBridge(cls,method,erasedJavaMethod(view,method.syntax.token));
                 }
-                boolean classInherited=inherited.stream().anyMatch(fn->!classes.get(fn.ownerClass).syntax.interfaceType) || javaInherited!=null;
+                boolean classInherited=inherited.stream().anyMatch(fn->!classes.get(fn.ownerClass).syntax.interfaceType) ||
+                    javaInherited.stream().anyMatch(v->!v.owner().isInterface() || (v.method().flags().flagsMask() & 0x0400)==0);
                 boolean defaultInherited=inherited.stream().anyMatch(fn->!fn.syntax.abstractMethod);
-                if(method.syntax.overrideMethod && inherited.isEmpty() && javaInherited==null)
+                if(method.syntax.overrideMethod && inherited.isEmpty() && javaInherited.isEmpty())
                     fail(method.syntax.token,"ИРК-ООП-0002","переопределить без унаследованного метода: "+method.syntax.name);
                 if(classInherited && !method.staticMember && !method.syntax.overrideMethod)
                     fail(method.syntax.token,"ИРК-ООП-0002","Для переопределения метода класса требуется переопределить: "+method.syntax.name);
@@ -883,7 +1105,7 @@ public final class SemanticAnalyzer {
                     registerBridge(cls,method,old);
                 }
             }
-            if(cls.syntax.interfaceType)continue;
+            if(cls.syntax.interfaceType)return;
             java.util.Map<String,FunctionSymbol> inherited=new java.util.LinkedHashMap<>();
             for(ClassSymbol parent=cls.parent;parent!=null;parent=parent.parent)
                 for(List<FunctionSymbol> methods:parent.methods.values())for(FunctionSymbol fn:methods) {
@@ -912,39 +1134,182 @@ public final class SemanticAnalyzer {
                 if(method.syntax.abstractMethod && (implementation==null || implementation.syntax.abstractMethod))
                     fail(cls.syntax.token,"ИРК-ООП-0003","Не реализован абстрактный метод: "+signature(method));
             }
-            if(cls.externalParent!=null) validateExternalConstructors(cls);
-            if(!cls.externalInterfaces.isEmpty()) validateExternalContracts(cls);
-            if(cls.parent!=null) {
-                Ast.SuperCall supercall=explicitSuper(cls.syntax.constructor);
-                if(cls.parent.constructor!=null && cls.parent.constructor.parameters.size()>0 && supercall==null)
-                    fail(cls.syntax.token,"ИРК-ООП-0004","Требуется явный вызов родитель(...) в конструкторе "+cls.syntax.name);
-                if(supercall!=null) {
-                    int expected=cls.parent.constructor==null?0:cls.parent.constructor.parameters.size();
-                    if(supercall.arguments().size()!=expected)
-                        fail(supercall.token(),"ИРК-ООП-0004","Неверное число аргументов родитель(...)");
+            validateConstructorDelegationCycles(cls);
+            if(cls.externalParent!=null && !cls.syntax.enumType && !cls.syntax.anonymousType) validateExternalConstructors(cls);
+            if(!cls.syntax.enumType) validateExternalContracts(cls,javaMethods);
+            if(cls.parent!=null && !cls.syntax.anonymousType) {
+                boolean parentHasZeroArg = cls.parent.constructors.isEmpty() || cls.parent.constructors.stream().anyMatch(
+                        c -> c.parameters.isEmpty() && (c.publicAccess || c.protectedAccess));
+                if (cls.syntax.constructors.isEmpty()) {
+                    if (!parentHasZeroArg)
+                        fail(cls.syntax.token,"ИРК-ООП-0004","Требуется явный вызов родитель(...) в конструкторе "+cls.syntax.name);
+                } else {
+                    for (Ast.Function ctor : cls.syntax.constructors) {
+                        if (explicitThis(ctor) != null) continue;
+                        Ast.SuperCall supercall = explicitSuper(ctor);
+                        if (supercall == null && !parentHasZeroArg)
+                            fail(ctor.token,"ИРК-ООП-0004","Требуется явный вызов родитель(...) в конструкторе "+cls.syntax.name);
+                    }
                 }
             }
+        } finally {
+            currentClass = saved;
         }
-        currentClass=null;
     }
-    private java.lang.reflect.Method externalInheritedMethod(ClassSymbol cls,FunctionSymbol method) {
-        if(cls.externalParent==null)return null;
-        String desc=exactMethodDescriptor(method);
-        int at=desc.indexOf(')');
-        String params=desc.substring(0,at+1);
-        for(Class<?> parent=cls.externalParent;parent!=null;parent=parent.getSuperclass())
-            for(java.lang.reflect.Method candidate:parent.getDeclaredMethods()) {
-                if(!candidate.getName().equals(method.syntax.name) ||
-                    !JavaInterop.methodDescriptor(candidate.getReturnType(),candidate.getParameterTypes()).startsWith(params))continue;
-                if(java.lang.reflect.Modifier.isPrivate(candidate.getModifiers()))continue;
-                if(!java.lang.reflect.Modifier.isPublic(candidate.getModifiers()) &&
-                    !java.lang.reflect.Modifier.isProtected(candidate.getModifiers()))continue;
-                return candidate;
+    private void validateConstructorDelegationCycles(ClassSymbol cls) {
+        java.util.Map<FunctionSymbol, FunctionSymbol> edges = new java.util.IdentityHashMap<>();
+        for (FunctionSymbol ctor : cls.constructors) {
+            Ast.ThisCall tc = explicitThis(ctor.syntax);
+            if (tc != null && tc.target != null) edges.put(ctor, tc.target);
+        }
+        for (FunctionSymbol start : edges.keySet()) {
+            java.util.Set<FunctionSymbol> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            FunctionSymbol cur = start;
+            while (cur != null) {
+                if (!seen.add(cur))
+                    fail(start.syntax.token, "ИРК-ООП-0004", "Циклическое делегирование конструкторов через это(...) в " + cls.syntax.name);
+                cur = edges.get(cur);
             }
-        return null;
+        }
     }
-    private String javaMethodDescriptor(java.lang.reflect.Method method) {
-        return JavaInterop.methodDescriptor(method.getReturnType(),method.getParameterTypes());
+    // Each view carries only the type variables declared by that particular Java owner.
+    private record JavaTypeView(JavaInterop.JavaType owner, Map<String,String> bindings) {}
+    private record JavaMethodView(JavaInterop.JavaType owner, Map<String,String> bindings,
+                                  java.lang.classfile.MethodModel method) {}
+
+    private void collectJavaViews(JavaInterop.JavaType owner, List<String> arguments,
+                                  List<JavaTypeView> out, Set<String> seen) {
+        if(owner==null || owner.model()==null || !seen.add(owner.getName()+arguments))return;
+        var signature=JavaInterop.classSignatureOf(owner.model());
+        Map<String,String> bindings=new LinkedHashMap<>();
+        if(signature!=null && signature.typeParameters().size()==arguments.size())
+            for(int i=0;i<arguments.size();i++)bindings.put(signature.typeParameters().get(i).identifier(),arguments.get(i));
+        out.add(new JavaTypeView(owner,bindings));
+        if(signature==null) {
+            collectJavaViews(interop.superclassOf(owner),List.of(),out,seen);
+            for(var it:interop.interfacesOf(owner))collectJavaViews(it,List.of(),out,seen);
+            return;
+        }
+        List<java.lang.classfile.Signature.ClassTypeSig> parents=new ArrayList<>();
+        parents.add(signature.superclassSignature()); parents.addAll(signature.superinterfaceSignatures());
+        for(var parent:parents) {
+            if(!(interop.fromClassfileSig(parent) instanceof JavaInterop.ClassSig cs))continue;
+            List<String> args=new ArrayList<>();
+            for(var arg:cs.typeArgs()) {
+                String value=javaViewReference(arg,bindings);
+                if(value==null) { args.clear(); break; }
+                args.add(value);
+            }
+            collectJavaViews(interop.load(cs.rawBinaryName()),args,out,seen);
+        }
+    }
+    private List<String> javaArguments(String written, Map<String,String> bindings,Token token) {
+        if(written==null)return List.of();
+        List<String> args=new ArrayList<>();
+        for(var arg:GenericTypes.parse(written).args()) {
+            String value=substitute(arg.canonical(),bindings);
+            args.add(value);
+        }
+        return args;
+    }
+    private void collectOwnJavaViews(ClassSymbol cls,Map<String,String> bindings,List<JavaTypeView> out,
+                                     Set<String> javaSeen,Set<String> ownSeen) {
+        if(cls==null || !ownSeen.add(cls.syntax.name+bindings))return;
+        if(cls.externalParent!=null && !cls.syntax.enumType)
+            collectJavaViews(cls.externalParent,javaArguments(cls.syntax.parent,bindings,cls.syntax.token),out,javaSeen);
+        if(cls.parent!=null)collectOwnJavaViews(cls.parent,ownParentBindings(cls.syntax.parent,cls.parent,bindings),out,javaSeen,ownSeen);
+        int externalIndex=0,ownIndex=0;
+        for(String written:cls.syntax.interfaces) {
+            ClassSymbol own=ownClassSilent(GenericTypes.raw(written));
+            if(own!=null) {
+                if(ownIndex<cls.interfaces.size())own=cls.interfaces.get(ownIndex++);
+                collectOwnJavaViews(own,ownParentBindings(written,own,bindings),out,javaSeen,ownSeen);
+            } else if(externalIndex<cls.externalInterfaces.size()) {
+                collectJavaViews(cls.externalInterfaces.get(externalIndex++),javaArguments(written,bindings,cls.syntax.token),out,javaSeen);
+            }
+        }
+        // Anonymous classes retain the external interface on the symbol rather than syntax.
+        for(;externalIndex<cls.externalInterfaces.size();externalIndex++)
+            collectJavaViews(cls.externalInterfaces.get(externalIndex),List.of(),out,javaSeen);
+    }
+    private Map<String,String> ownParentBindings(String written,ClassSymbol parent,Map<String,String> bindings) {
+        Map<String,String> result=new LinkedHashMap<>();
+        if(written!=null) {
+            var args=GenericTypes.parse(written).args();
+            for(int i=0;i<Math.min(args.size(),parent.syntax.typeParameters.size());i++)
+                result.put(parent.syntax.typeParameters.get(i),substitute(args.get(i).canonical(),bindings));
+        }
+        return result;
+    }
+    private List<JavaMethodView> externalMethods(ClassSymbol cls) {
+        List<JavaTypeView> types=new ArrayList<>();
+        collectOwnJavaViews(cls,Map.of(),types,new HashSet<>(),new HashSet<>());
+        List<JavaMethodView> result=new ArrayList<>();
+        for(var view:types)for(var candidate:view.owner().model().methods()) {
+            int flags=candidate.flags().flagsMask();
+            if((flags & (0x0001|0x0004))==0 || candidate.methodName().stringValue().startsWith("<") ||
+               view.owner().isInterface() && (flags & 0x0008)!=0)continue;
+            result.add(new JavaMethodView(view.owner(),view.bindings(),candidate));
+        }
+        return result;
+    }
+    private String specializedJavaDescriptor(JavaMethodView view,boolean result,int index,Token token) {
+        var method=view.method();
+        var erased=method.methodTypeSymbol();
+        String fallback=result?erased.returnType().descriptorString():erased.parameterType(index).descriptorString();
+        String resolved=specializedJavaReference(view,result,index);
+        if(resolved==null)return fallback;
+        // Only a substituted generic position may be represented as an Irkut primitive.
+        Type t=typeOf(resolved,token);
+        return jvmDescriptor(t,t.base()==Type.OBJECT?canonicalClass(resolved,token):null);
+    }
+    private String specializedJavaReference(JavaMethodView view,boolean result,int index) {
+        var generic=JavaInterop.methodSignatureOf(view.method());
+        if(generic==null)return null;
+        Map<String,String> bindings=new LinkedHashMap<>(view.bindings());
+        for(var variable:generic.typeParameters())bindings.remove(variable.identifier());
+        return javaViewReference(interop.fromClassfileSig(result?generic.result():generic.arguments().get(index)),bindings);
+    }
+    private boolean javaGenericOverrideArgumentsMatch(String actual,String expected) {
+        if(actual==null || expected==null)return true;
+        var a=GenericTypes.parse(actual);var b=GenericTypes.parse(expected);
+        // A raw declaration is legal in Java; two explicit instantiations must agree.
+        if(a.args().isEmpty() || b.args().isEmpty())return true;
+        return sameGenericArgument(a,b);
+    }
+    private boolean javaParametersMatch(FunctionSymbol fn,JavaMethodView view) {
+        if(!fn.syntax.name.equals(view.method().methodName().stringValue()) || fn.parameters.size()!=view.method().methodTypeSymbol().parameterCount())return false;
+        for(int i=0;i<fn.parameters.size();i++) {
+            Type type=fn.parameters.get(i);
+            String actual=jvmDescriptor(type,type.base()==Type.OBJECT?fn.syntax.parameters.get(i).resolvedTypeName:null);
+            if(!actual.equals(specializedJavaDescriptor(view,false,i,fn.syntax.token)) ||
+               !javaGenericOverrideArgumentsMatch(fn.syntax.parameters.get(i).typeName,specializedJavaReference(view,false,i)))return false;
+        }
+        return true;
+    }
+    private boolean javaReturnCompatible(FunctionSymbol fn,JavaMethodView view) {
+        String actual=jvmDescriptor(fn.returnType,fn.returnClass);
+        String expected=specializedJavaDescriptor(view,true,0,fn.syntax.token);
+        if(actual.equals(expected))return javaGenericOverrideArgumentsMatch(fn.syntax.declaredReturnType,specializedJavaReference(view,true,0));
+        if(!(expected.startsWith("L") || expected.startsWith("[")) || !(actual.startsWith("L") || actual.startsWith("[")))return false;
+        var target=interop.loadDescriptor(expected); var source=interop.loadDescriptor(actual);
+        return target!=null && (source!=null?interop.isAssignable(target,source):isSourceAssignableToJava(fn.returnClass,target));
+    }
+    private FunctionSymbol erasedJavaMethod(JavaMethodView view,Token token) {
+        var descriptor=view.method().methodTypeSymbol();
+        List<Type> types=new ArrayList<>(); List<Ast.Parameter> params=new ArrayList<>();
+        for(var param:descriptor.parameterList()) {
+            var jt=interop.loadDescriptor(param.descriptorString()); Type t=JavaInterop.type(jt);
+            types.add(t);
+            var p=new Ast.Parameter(token,"$bridge$"+params.size(),jt.getName(),null);
+            p.resolvedTypeName=t.base()==Type.OBJECT?jt.getName():null;params.add(p);
+        }
+        var jt=interop.loadDescriptor(descriptor.returnType().descriptorString()); Type t=JavaInterop.type(jt);
+        var syntax=new Ast.Function(token,view.method().methodName().stringValue(),params,jt.getName(),null,null);
+        int flags=view.method().flags().flagsMask();
+        syntax.publicAccess=(flags & 1)!=0; syntax.protectedAccess=(flags & 4)!=0;
+        var fn=new FunctionSymbol(syntax,types,t);fn.returnClass=t.base()==Type.OBJECT?jt.getName():null;
+        return fn;
     }
     private String exactMethodDescriptor(FunctionSymbol function) {
         StringBuilder b=new StringBuilder("(");
@@ -964,44 +1329,47 @@ public final class SemanticAnalyzer {
         return "L"+binary.replace('.','/')+";";
     }
     private void validateExternalConstructors(ClassSymbol cls) {
-        Ast.SuperCall call=explicitSuper(cls.syntax.constructor);
-        List<Type> args=new ArrayList<>(); List<String> names=new ArrayList<>();
-        if(call==null) {
+        boolean needsZeroArg = cls.syntax.constructors.isEmpty();
+        for (Ast.Function ctor : cls.syntax.constructors) {
+            if (explicitThis(ctor) == null && explicitSuper(ctor) == null) {
+                needsZeroArg = true;
+                break;
+            }
+        }
+        if (needsZeroArg) {
+            List<Type> args=new ArrayList<>(); List<String> names=new ArrayList<>();
             cls.externalSuperConstructor=resolveJava(cls.syntax.token,()->interop.subclassConstructor(cls.externalParent,args,names));
             if(cls.externalSuperConstructor==null || !cls.externalSuperConstructor.parameters().isEmpty())
                 fail(cls.syntax.token,"ИРК-ООП-0004","Родителю Java необходим доступный конструктор без параметров или родитель(...): "+cls.externalParent.getName());
         }
     }
-    private boolean implementsJavaContract(ClassSymbol cls,java.lang.reflect.Method wanted) {
-        String signature=javaMethodDescriptor(wanted);
-        for(ClassSymbol own=cls;own!=null;own=own.parent)
-            for(FunctionSymbol function:own.methods.getOrDefault(wanted.getName(),List.of())) {
-                if(function.staticMember || function.syntax.abstractMethod || !function.publicAccess)continue;
-                if(exactMethodDescriptor(function).equals(signature))return true;
+    private void validateExternalContracts(ClassSymbol cls,List<JavaMethodView> methods) {
+        for(var wanted:methods) {
+            int flags=wanted.method().flags().flagsMask();
+            if((flags & 0x0400)==0 || (flags & 0x0008)!=0)continue;
+            boolean implemented=false;
+            for(ClassSymbol own=cls;own!=null && !implemented;own=own.parent)
+                for(var fn:own.methods.getOrDefault(wanted.method().methodName().stringValue(),List.of())) {
+                    if(fn.staticMember || fn.syntax.abstractMethod || !javaParametersMatch(fn,wanted) || !javaReturnCompatible(fn,wanted))continue;
+                    if((flags & 1)!=0 && !fn.publicAccess || (flags & 4)!=0 && !fn.publicAccess && !fn.protectedAccess)continue;
+                    registerBridge(cls,fn,erasedJavaMethod(wanted,fn.syntax.token));implemented=true;break;
+                }
+            if(!implemented)for(var candidate:methods) {
+                int mod=candidate.method().flags().flagsMask();
+                if((mod & (0x0400|0x0008))!=0 || !candidate.method().methodName().equals(wanted.method().methodName()) ||
+                   (flags & 1)!=0 && (mod & 1)==0)continue;
+                if(!candidate.method().methodType().stringValue().equals(wanted.method().methodType().stringValue()))continue;
+                if(!interop.isAssignable(wanted.owner(),candidate.owner()) && candidate.owner().isInterface())continue;
+                // A more specific abstract declaration can cancel a concrete ancestor.
+                if(methods.stream().anyMatch(v->v!=candidate && v.owner()!=candidate.owner() &&
+                    (v.method().flags().flagsMask() & 0x0400)!=0 &&
+                    v.method().methodName().equals(candidate.method().methodName()) &&
+                    v.method().methodType().stringValue().equals(candidate.method().methodType().stringValue()) &&
+                    interop.isAssignable(candidate.owner(),v.owner())))continue;
+                implemented=true;break;
             }
-        Class<?> javaBase=cls.externalParent;
-        if(javaBase==null && cls.parent!=null)javaBase=cls.parent.externalParent;
-        if(javaBase!=null)for(java.lang.reflect.Method method:javaBase.getMethods())
-            if(method.getName().equals(wanted.getName()) && javaMethodDescriptor(method).equals(signature) &&
-                !java.lang.reflect.Modifier.isAbstract(method.getModifiers()) &&
-                java.lang.reflect.Modifier.isPublic(method.getModifiers()))return true;
-        return false;
-    }
-    private void validateExternalContracts(ClassSymbol cls) {
-        for(Class<?> iface:cls.externalInterfaces)for(java.lang.reflect.Method javaMethod:iface.getMethods()) {
-            if(javaMethod.isDefault() || java.lang.reflect.Modifier.isStatic(javaMethod.getModifiers()) ||
-                !java.lang.reflect.Modifier.isAbstract(javaMethod.getModifiers()))continue;
-            String expected=javaMethodDescriptor(javaMethod);
-            if(!implementsJavaContract(cls,javaMethod) && !cls.syntax.abstractType)
-                fail(cls.syntax.token,"ИРК-ООП-0003","Класс не реализует метод Java-интерфейса "+iface.getName()+"."+javaMethod.getName()+expected);
-        }
-        if(cls.externalParent!=null && !cls.syntax.abstractType) {
-            for(java.lang.reflect.Method method:cls.externalParent.getMethods()) {
-                if(!java.lang.reflect.Modifier.isAbstract(method.getModifiers()) ||
-                    java.lang.reflect.Modifier.isStatic(method.getModifiers()))continue;
-                if(!implementsJavaContract(cls,method))
-                    fail(cls.syntax.token,"ИРК-ООП-0003","Не реализован абстрактный Java-метод: "+method.getName()+javaMethodDescriptor(method));
-            }
+            if(!implemented && !cls.syntax.abstractType)
+                fail(cls.syntax.token,"ИРК-ООП-0003","Не реализован Java-метод: "+wanted.owner().getName()+"."+wanted.method().methodName().stringValue()+wanted.method().methodType().stringValue());
         }
     }
     private java.util.Set<ClassSymbol> allInterfaces(ClassSymbol cls) {
@@ -1015,13 +1383,226 @@ public final class SemanticAnalyzer {
         collectInterfaces(cls.parent,result,seen);
     }
     private Ast.SuperCall explicitSuper(Ast.Function ctor) {
-        if(ctor==null)return null;
+        if(ctor==null || ctor.body==null)return null;
         Ast.SuperCall found=null;
         for(int i=0;i<ctor.body.statements().size();i++)if(ctor.body.statements().get(i) instanceof Ast.SuperCall call) {
             if(i!=0||found!=null)fail(call.token(),"ИРК-ООП-0004","родитель(...) должен быть первой инструкцией конструктора");
             found=call;
         }
         return found;
+    }
+    private Ast.ThisCall explicitThis(Ast.Function ctor) {
+        if(ctor==null || ctor.body==null)return null;
+        Ast.ThisCall found=null;
+        for(int i=0;i<ctor.body.statements().size();i++)if(ctor.body.statements().get(i) instanceof Ast.ThisCall call) {
+            if(i!=0||found!=null)fail(call.token(),"ИРК-ООП-0004","это(...) должен быть первой инструкцией конструктора");
+            found=call;
+        }
+        return found;
+    }
+    private void registerEnumSyntheticMethods(ClassSymbol cls) {
+        Token tok = cls.syntax.token;
+        String arrType = cls.syntax.name + "[]";
+        Ast.Function valuesFn = new Ast.Function(tok, "values", List.of(), arrType, null, null);
+        valuesFn.ownerClass = cls.syntax.name;
+        valuesFn.staticMember = true;
+        valuesFn.publicAccess = true;
+        FunctionSymbol valuesSym = new FunctionSymbol(valuesFn, List.of(), Type.OBJECT);
+        valuesSym.ownerClass = cls.syntax.name;
+        valuesSym.returnClass = canonicalClass(arrType, tok);
+        valuesSym.analyzed = true;
+        valuesFn.symbol = valuesSym;
+        cls.methods.computeIfAbsent("values", k -> new ArrayList<>()).add(valuesSym);
+
+        Ast.Parameter nameParam = new Ast.Parameter(tok, "имя", "строка", null);
+        Ast.Function valueOfFn = new Ast.Function(tok, "valueOf", List.of(nameParam), cls.syntax.name, null, null);
+        valueOfFn.ownerClass = cls.syntax.name;
+        valueOfFn.staticMember = true;
+        valueOfFn.publicAccess = true;
+        FunctionSymbol valueOfSym = new FunctionSymbol(valueOfFn, List.of(Type.STRING), Type.OBJECT);
+        valueOfSym.ownerClass = cls.syntax.name;
+        valueOfSym.returnClass = cls.syntax.name;
+        valueOfSym.analyzed = true;
+        valueOfFn.symbol = valueOfSym;
+        cls.methods.computeIfAbsent("valueOf", k -> new ArrayList<>()).add(valueOfSym);
+    }
+    private void analyzeEnumEntries(ClassSymbol cls) {
+        int symbolCountBefore = symbols.size();
+        for (Ast.EnumEntry entry : cls.syntax.enumEntries) {
+            if (cls.constructors.isEmpty()) {
+                if (!entry.arguments().isEmpty())
+                    fail(entry.token(), "ИРК-ФУН-0006", "Перечисление " + cls.syntax.name + " не имеет конструктора с параметрами");
+                cls.enumEntryInits.add(new EnumEntryInit(entry, null, null));
+            } else {
+                ConstructorResolution res = resolveConstructorOverload(cls, entry.arguments(), java.util.Map.of(), entry.token(), null, false, true);
+                cls.enumEntryInits.add(new EnumEntryInit(entry, res.target(), res.invocation()));
+            }
+        }
+        cls.staticInitializerTemps.addAll(symbols.subList(symbolCountBefore, symbols.size()));
+    }
+
+    private record ConstructorResolution(FunctionSymbol target, irkut.ir.InvocationPlan invocation) {}
+
+    private boolean isSubclassOf(ClassSymbol sub, ClassSymbol sup) {
+        for (ClassSymbol cur = sub; cur != null; cur = cur.parent) {
+            if (cur == sup) return true;
+        }
+        return false;
+    }
+
+    private boolean isConstructorAccessible(ClassSymbol cls, FunctionSymbol ctor,
+                                            boolean checkProtectedForSubclass, boolean allowPrivate) {
+        if (allowPrivate) return true;
+        if (ctor.syntax.moduleInternal && !cls.syntax.module.equals(moduleNow())) return false;
+        if (ctor.publicAccess) return true;
+        if (currentClass != null && currentClass.syntax.name.equals(cls.syntax.name)) return true;
+        if (ctor.protectedAccess && (checkProtectedForSubclass || (currentClass != null && isSubclassOf(currentClass, cls)))) {
+            return true;
+        }
+        return false;
+    }
+
+    private ConstructorResolution resolveConstructorOverload(ClassSymbol cls, List<Ast.Argument> arguments,
+                                                             java.util.Map<String, String> classTypes, Token token,
+                                                             FunctionSymbol excludeSelf,
+                                                             boolean checkProtectedForSubclass, boolean allowPrivate) {
+        if (cls.constructors.isEmpty()) {
+            if (!arguments.isEmpty())
+                fail(token, "ИРК-ФУН-0006", "Конструктор без параметров: " + cls.syntax.name);
+            return new ConstructorResolution(null, null);
+        }
+        java.util.Set<String> suppliedNames = new java.util.HashSet<>();
+        List<Type> args = new ArrayList<>();
+        for (Ast.Argument arg : arguments) {
+            if (arg.name() != null && !suppliedNames.add(arg.name()))
+                fail(arg.token(), "ИРК-ФУН-0007", "Повторный именованный аргумент конструктора: " + arg.name());
+            if (isFunctionalExpr(arg.value())) {
+                args.add(null);
+            } else {
+                Type actual = expr(arg.value());
+                if (actual == Type.VOID) fail(arg.token(), "ИРК-ТИП-0601", "Аргумент конструктора не может быть ничего");
+                args.add(actual);
+            }
+        }
+        FunctionSymbol chosen = null;
+        int[] chosenMapping = null;
+        int bestCost = Integer.MAX_VALUE;
+        int bestDefaults = Integer.MAX_VALUE;
+        boolean ambiguous = false;
+        FunctionSymbol inaccessibleMatch = null;
+        for (FunctionSymbol candidate : cls.constructors) {
+            if (candidate == excludeSelf) continue;
+            int n = candidate.parameters.size();
+            if (args.size() > n) continue;
+            boolean good = true;
+            int cost = 0, defaults = 0, position = 0;
+            boolean[] used = new boolean[n];
+            int[] mapping = new int[args.size()];
+            for (int i = 0; i < args.size(); i++) {
+                Ast.Argument supplied = arguments.get(i);
+                int at;
+                if (supplied.name() == null) at = position++;
+                else {
+                    at = -1;
+                    for (int j = 0; j < n; j++) {
+                        if (candidate.syntax.parameters.get(j).name.equals(supplied.name())) { at = j; break; }
+                    }
+                }
+                if (at < 0 || at >= n || used[at]) { good = false; break; }
+                used[at] = true;
+                mapping[i] = at;
+                String requiredName = substitute(candidate.syntax.parameters.get(at).typeName, classTypes);
+                if (supplied.value() instanceof Ast.Lambda lam) {
+                    LambdaTarget lt = resolveLambdaTargetFromName(requiredName, token);
+                    if (lt == null || lt.paramTypes().size() != lam.parameters.size()) { good = false; break; }
+                    continue;
+                }
+                if (supplied.value() instanceof Ast.MethodRef) {
+                    LambdaTarget lt = resolveLambdaTargetFromName(requiredName, token);
+                    if (lt == null) { good = false; break; }
+                    continue;
+                }
+                Type expected = typeOf(requiredName, supplied.token());
+                Type actual = contextualFloatLiteral(supplied.value(), args.get(i), expected, supplied.token());
+                if (actual != candidate.parameters.get(at)) cost++;
+                if (!assignable(actual, expected)
+                        || (expected.base() == Type.OBJECT && !classesCompatible(supplied.value().className, canonicalClass(requiredName, supplied.token())))
+                        || !genericAssignable(supplied.value(), typeSignature(requiredName), supplied.token())) {
+                    good = false;
+                    break;
+                }
+            }
+            if (!good) continue;
+            for (int i = 0; i < n; i++) {
+                if (!used[i]) {
+                    if (candidate.syntax.parameters.get(i).defaultValue == null) { good = false; break; }
+                    defaults++;
+                }
+            }
+            if (!good) continue;
+            if (!isConstructorAccessible(cls, candidate, checkProtectedForSubclass, allowPrivate)) {
+                inaccessibleMatch = candidate;
+                continue;
+            }
+            if (cost < bestCost || (cost == bestCost && defaults < bestDefaults)) {
+                chosen = candidate;
+                chosenMapping = mapping;
+                bestCost = cost;
+                bestDefaults = defaults;
+                ambiguous = false;
+            } else if (cost == bestCost && defaults == bestDefaults) {
+                ambiguous = true;
+            }
+        }
+        if (ambiguous) fail(token, "ИРК-ФУН-0005", "Неоднозначный вызов конструктора: " + cls.syntax.name);
+        if (chosen == null) {
+            if (inaccessibleMatch != null) fail(token, "ИРК-ДОСТ-0001", "Конструктор недоступен (приватный или защищённый): " + cls.syntax.name);
+            fail(token, "ИРК-ФУН-0006", "Нет подходящего конструктора: " + cls.syntax.name);
+        }
+        for (int i = 0; i < arguments.size(); i++) {
+            Ast.Argument supplied = arguments.get(i);
+            String requiredName = substitute(chosen.syntax.parameters.get(chosenMapping[i]).typeName, classTypes);
+            Type expected = typeOf(requiredName, supplied.token());
+            if (isFunctionalExpr(supplied.value())) {
+                analyzeFunctional(supplied.value(), resolveLambdaTargetFromName(requiredName, supplied.token()));
+            } else {
+                contextualFloatLiteral(supplied.value(), supplied.value().type, expected, supplied.token());
+            }
+            if (supplied.value().platformNullable && !expected.nullable())
+                fail(supplied.token(), "ИРК-NULL-0003", "Java platform-аргумент требует nullable-параметр");
+        }
+        return new ConstructorResolution(chosen, planInvocation(chosen, arguments, chosenMapping));
+    }
+
+    private boolean isFunctionalExpr(Ast.Expr expr) {
+        return expr instanceof Ast.Lambda || expr instanceof Ast.MethodRef;
+    }
+
+    private JavaInterop.ArgHint functionalArgHint(Ast.Expr expr) {
+        if (expr instanceof Ast.Lambda lam) return lambdaArgHint(lam);
+        return JavaInterop.ArgHint.ofLambda(-1, false, false);
+    }
+
+    private Type analyzeFunctional(Ast.Expr expr, LambdaTarget target) {
+        if (expr instanceof Ast.Lambda lam) return analyzeLambda(lam, target);
+        if (expr instanceof Ast.MethodRef mref) return analyzeMethodRef(mref, target);
+        return expr(expr);
+    }
+
+    private Type analyzeWithTarget(Ast.Expr expr, String targetTypeName, Token token) {
+        if (expr instanceof Ast.Lambda lam && targetTypeName != null) {
+            return analyzeLambda(lam, resolveLambdaTargetFromName(targetTypeName, token));
+        }
+        if (expr instanceof Ast.MethodRef mref && targetTypeName != null) {
+            return analyzeMethodRef(mref, resolveLambdaTargetFromName(targetTypeName, token));
+        }
+        return expr(expr);
+    }
+
+    private String irkutArrayElement(String className) {
+        if (className == null || !className.startsWith("[L") || !className.endsWith(";")) return null;
+        String elem = className.substring(2, className.length() - 1);
+        return ownClassSilent(elem) != null ? elem : null;
     }
 
     private void ensureAnalyzed(FunctionSymbol function) {
@@ -1051,6 +1632,13 @@ public final class SemanticAnalyzer {
         if (currentClass != null && !function.staticMember) {
             Symbol thiz = new Symbol("это", Type.OBJECT, false, 0, currentClass.syntax.name);
             scopes.getLast().put("это", thiz); symbols.add(thiz); nextSlot = 1;
+            if (currentClass.syntax.enumType && function.syntax.constructor) {
+                Symbol enumName = new Symbol("$enum$name", Type.STRING, false, 1);
+                Symbol enumOrd = new Symbol("$enum$ordinal", Type.INT, false, 2);
+                symbols.add(enumName);
+                symbols.add(enumOrd);
+                nextSlot = 3;
+            }
         }
         try {
             for (int i = 0; i < function.syntax.parameters.size(); i++) {
@@ -1071,7 +1659,7 @@ public final class SemanticAnalyzer {
                 Ast.Parameter param = function.syntax.parameters.get(i);
                 if (param.defaultValue != null) {
                     if(param.defaultValue instanceof Ast.ListLiteral list)list.expectedType=param.typeName;
-                    Type actual = expr(param.defaultValue);
+                    Type actual = analyzeWithTarget(param.defaultValue, param.typeName, param.token);
                     Type expected = function.parameters.get(i);
                     actual=contextualFloatLiteral(param.defaultValue,actual,expected,param.token);
                     if (actual == Type.VOID || !assignable(actual, expected) || !genericAssignable(param.defaultValue,typeSignature(param.typeName),param.token))
@@ -1080,7 +1668,7 @@ public final class SemanticAnalyzer {
                 parametersInScope.put(param.name, param.symbol);
             }
             if (function.syntax.expressionBody != null) {
-                Type expressionType = expr(function.syntax.expressionBody);
+                Type expressionType = analyzeWithTarget(function.syntax.expressionBody, function.syntax.declaredReturnType, function.syntax.token);
                 if (expressionType == Type.VOID) fail(function.syntax.token, "ИРК-ФУН-0002", "Тело функции => должно возвращать значение");
                 if (function.returnType == null) {
                     function.returnType = expressionType;
@@ -1164,64 +1752,140 @@ public final class SemanticAnalyzer {
         }
         return null;
     }
+    private static Ast.Literal unwrapNumericLiteral(Ast.Expr expr) {
+        if (expr instanceof Ast.Literal lit) return lit;
+        if (expr instanceof Ast.Unary unary && (unary.operator.equals("-") || unary.operator.equals("+"))
+                && unary.value instanceof Ast.Literal lit) return lit;
+        return null;
+    }
+    private static BigInteger signedIntLiteralValue(Ast.Expr expr) {
+        if (expr instanceof Ast.Literal lit && lit.value instanceof BigInteger b) return b;
+        if (expr instanceof Ast.Unary unary && unary.value instanceof Ast.Literal lit && lit.value instanceof BigInteger b) {
+            if (unary.operator.equals("-")) return b.negate();
+            if (unary.operator.equals("+")) return b;
+        }
+        return null;
+    }
+    private static JavaInterop.ArgHint argHint(Ast.Expr expr) {
+        Ast.Literal lit = unwrapNumericLiteral(expr);
+        if (lit == null) return JavaInterop.ArgHint.NONE;
+        if (lit.value instanceof Double d && expr.type == Type.DOUBLE && !Float.isInfinite(d.floatValue()))
+            return new JavaInterop.ArgHint(true, null);
+        if (lit.value instanceof BigInteger && (expr.type == Type.INT || expr.type == Type.LONG))
+            return new JavaInterop.ArgHint(false, signedIntLiteralValue(expr));
+        return JavaInterop.ArgHint.NONE;
+    }
+    private void applyJavaLiteralNarrowing(Ast.Expr arg, JavaInterop.JavaType target, Token where) {
+        if (target == null) return;
+        String tname = target.getName();
+        if (target == JavaInterop.JavaType.FLOAT || "java.lang.Float".equals(tname)) {
+            contextualFloatLiteral(arg, arg.type, Type.FLOAT, where);
+        } else if (target == JavaInterop.JavaType.BYTE || "java.lang.Byte".equals(tname)) {
+            contextualFloatLiteral(arg, arg.type, Type.BYTE, where);
+        } else if (target == JavaInterop.JavaType.SHORT || "java.lang.Short".equals(tname)) {
+            contextualFloatLiteral(arg, arg.type, Type.SHORT, where);
+        }
+    }
     private Type contextualFloatLiteral(Ast.Expr initializer, Type actual, Type target, Token where) {
-        if(target!=Type.FLOAT || actual!=Type.DOUBLE) return actual;
-        Ast.Literal literal=null;
-        if(initializer instanceof Ast.Literal value) literal=value;
-        else if(initializer instanceof Ast.Unary unary && (unary.operator.equals("-")||unary.operator.equals("+"))
-                && unary.value instanceof Ast.Literal value) literal=value;
-        if(literal==null || !(literal.value instanceof Double number)) return actual;
-        if(Float.isInfinite(number.floatValue()))
-            fail(where,"ИРК-ЧИС-0001","Литерал не помещается в дробное32");
-        literal.type=Type.FLOAT;
-        initializer.type=Type.FLOAT;
-        return Type.FLOAT;
+        Type baseTarget = target.base();
+        if (baseTarget == Type.FLOAT && actual == Type.DOUBLE) {
+            Ast.Literal literal = unwrapNumericLiteral(initializer);
+            if (literal == null || !(literal.value instanceof Double number)) return actual;
+            if (Float.isInfinite(number.floatValue()))
+                fail(where, "ИРК-ЧИС-0001", "Литерал не помещается в дробное32");
+            literal.type = Type.FLOAT;
+            initializer.type = Type.FLOAT;
+            return Type.FLOAT;
+        }
+        if ((baseTarget == Type.BYTE || baseTarget == Type.SHORT) && actual == Type.INT) {
+            BigInteger value = signedIntLiteralValue(initializer);
+            if (value != null) {
+                long min = baseTarget == Type.BYTE ? Byte.MIN_VALUE : Short.MIN_VALUE;
+                long max = baseTarget == Type.BYTE ? Byte.MAX_VALUE : Short.MAX_VALUE;
+                if (value.compareTo(BigInteger.valueOf(min)) >= 0 && value.compareTo(BigInteger.valueOf(max)) <= 0) {
+                    Ast.Literal literal = unwrapNumericLiteral(initializer);
+                    if (literal != null) literal.type = baseTarget;
+                    initializer.type = baseTarget;
+                    return baseTarget;
+                }
+            }
+        }
+        return actual;
     }
 
     private void analyze(Ast.Stmt stmt) {
+        if (stmt instanceof Ast.ThisCall call) {
+            if (currentFunction == null || !currentFunction.syntax.constructor || currentClass == null)
+                fail(call.token(), "ИРК-ООП-0004", "это(...) допустим только в конструкторе класса");
+            Ast.ThisCall expected = explicitThis(currentFunction.syntax);
+            if (expected != call) fail(call.token(), "ИРК-ООП-0004", "это(...) должен быть первой инструкцией конструктора");
+            ConstructorResolution res = resolveConstructorOverload(currentClass, call.arguments(), java.util.Map.of(), call.token(), null, false, true);
+            call.target = res.target();
+            call.invocation = res.invocation();
+            return;
+        }
         if (stmt instanceof Ast.SuperCall call) {
             if(currentFunction==null || !currentFunction.syntax.constructor || currentClass==null ||
-                (currentClass.parent==null && currentClass.externalParent==null))
+                (currentClass.parent==null && currentClass.externalParent==null) || currentClass.syntax.enumType)
                 fail(call.token(),"ИРК-ООП-0004","родитель(...) допустим только в конструкторе подкласса");
             Ast.SuperCall expected=explicitSuper(currentFunction.syntax);
             if(expected!=call)fail(call.token(),"ИРК-ООП-0004","родитель(...) должен быть первой инструкцией конструктора");
             if(currentClass.externalParent!=null) {
                 List<Type> types=new ArrayList<>(); List<String> names=new ArrayList<>();
+                List<JavaInterop.ArgHint> hints=new ArrayList<>();
                 for(Ast.Argument arg:call.arguments()) {
                     if(arg.name()!=null)fail(arg.token(),"ИРК-ООП-0004","Именованные Java super-аргументы не поддерживаются");
-                    types.add(expr(arg.value()));names.add(arg.value().className);
+                    if (isFunctionalExpr(arg.value())) {
+                        types.add(null); names.add(null);
+                        hints.add(functionalArgHint(arg.value()));
+                    } else {
+                        types.add(expr(arg.value()));names.add(arg.value().className);
+                        hints.add(argHint(arg.value()));
+                    }
                 }
-                currentClass.externalSuperConstructor=resolveJava(call.token(),()->
-                    interop.subclassConstructor(currentClass.externalParent,types,names));
-                if(currentClass.externalSuperConstructor==null || !currentClass.externalSuperConstructor.supportedArguments())
+                JavaInterop.ResolvedConstructor resolvedSuper = resolveJava(call.token(),()->
+                    interop.subclassConstructor(currentClass.externalParent,types,names,hints));
+                if(resolvedSuper==null || !resolvedSuper.supportedArguments())
                     fail(call.token(),"ИРК-ООП-0004","Нет доступного Java-конструктора родителя для переданных аргументов");
+                call.javaConstructor = resolvedSuper;
+                currentClass.externalSuperConstructor = resolvedSuper;
+                for(int i=0;i<call.arguments().size();i++) {
+                    Ast.Expr value = call.arguments().get(i).value();
+                    if (isFunctionalExpr(value)) {
+                        JavaInterop.JavaType paramCls = resolvedSuper.argumentType(i);
+                        JavaInterop.GenericSig gParam = resolvedSuper.genericArgumentType(i);
+                        analyzeFunctional(value, resolveLambdaTargetFromJava(paramCls, gParam, null, call.arguments().get(i).token()));
+                    } else {
+                        applyJavaLiteralNarrowing(value,resolvedSuper.argumentType(i),call.arguments().get(i).token());
+                    }
+                }
                 return;
             }
-            FunctionSymbol superCtor=currentClass.parent.constructor;
-            for(int i=0;i<call.arguments().size();i++) {
-                Ast.Argument arg=call.arguments().get(i);
-                if(arg.name()!=null)fail(arg.token(),"ИРК-ООП-0004","Именованные аргументы родитель пока не поддерживаются");
-                Type actual=expr(arg.value());
-                String requiredName=substitute(superCtor.syntax.parameters.get(i).typeName,
-                    inheritedBindings(null,currentClass,currentClass.parent,arg.token()));
-                Type required=typeOf(requiredName,arg.token());
-                if(!assignable(actual,required) || required==Type.OBJECT && !classesCompatible(arg.value().className,canonicalClass(requiredName,arg.token())) ||
-                        !genericAssignable(arg.value(),typeSignature(requiredName),arg.token()))
-                    fail(arg.token(),"ИРК-ТИП-0601","Несовместимый параметр родитель(...)");
-            }
+            java.util.Map<String, String> parentBindings = inheritedBindings(null, currentClass, currentClass.parent, call.token());
+            ConstructorResolution res = resolveConstructorOverload(currentClass.parent, call.arguments(), parentBindings, call.token(), null, true, false);
+            call.target = res.target();
+            call.invocation = res.invocation();
+            return;
+        }
+        if (stmt instanceof Ast.WhenStmt when) {
+            analyzeWhenStmt(when);
             return;
         }
         if (stmt instanceof Ast.Return ret) {
             if (currentFunction == null) fail(ret.token(), "ИРК-ФУН-0004", "вернуть допустимо только внутри функции");
             if(ret.value() instanceof Ast.ListLiteral list)list.expectedType=currentFunction.syntax.declaredReturnType;
-            Type type = ret.value() == null ? Type.VOID : expr(ret.value());
+            Type type = ret.value() == null ? Type.VOID
+                    : analyzeWithTarget(ret.value(), currentFunction.syntax.declaredReturnType, ret.token());
             if(ret.value()!=null && currentFunction.returnType!=null)
                 type=contextualFloatLiteral(ret.value(),type,currentFunction.returnType,ret.token());
             if (ret.value() != null && type == Type.VOID)
                 fail(ret.token(), "ИРК-ФУН-0002", "Значение типа ничего нельзя возвращать выражением");
             if (currentFunction.returnType != null && ret.value()!=null && ret.value().platformNullable && !currentFunction.returnType.nullable())
                 fail(ret.token(),"ИРК-NULL-0003","Нельзя возвращать Java platform-значение как гарантированно непустое");
-            if (currentFunction.returnType != null && (!assignable(type, currentFunction.returnType)
+            boolean objectWildcardReturn = currentFunction.returnType == Type.OBJECT
+                    && "java.lang.Object".equals(currentFunction.returnClass)
+                    && type != Type.VOID;
+            if (currentFunction.returnType != null && !objectWildcardReturn && (!assignable(type, currentFunction.returnType)
                     || !classesCompatible(ret.value() == null ? null : ret.value().className, currentFunction.returnClass)
                     || !(ret.value()==null ? genericCompatible(null,typeSignature(currentFunction.syntax.declaredReturnType)) :
                         genericAssignable(ret.value(),typeSignature(currentFunction.syntax.declaredReturnType),ret.token())))) {
@@ -1234,17 +1898,43 @@ public final class SemanticAnalyzer {
         }
         if (stmt instanceof Ast.IndexAssign assign) {
             Type receiver=expr(assign.receiver);
-            Class<?> arrayClass=interop.load(assign.receiver.className==null?"":assign.receiver.className);
+            JavaInterop.JavaType arrayClass=interop.load(assign.receiver.className==null?"":assign.receiver.className);
+            String irkutElem = arrayClass == null ? irkutArrayElement(assign.receiver.className) : null;
             if(arrayClass!=null && arrayClass.isArray()) {
                 if(assign.receiver.platformNullable)
                     fail(assign.token,"ИРК-NULL-0001","Java-массив может быть пусто; используйте проверить_не_пусто");
                 if(receiver.nullable())fail(assign.token,"ИРК-NULL-0001","Нельзя индексировать nullable Java-массив");
                 if(expr(assign.index)!=Type.INT)fail(assign.token,"ИРК-ТИП-0601","Индекс Java-массива должен быть целым");
-                Class<?> component=arrayClass.getComponentType();
-                Type actual=expr(assign.value);
-                if(interop.parameterScore(component,actual,assign.value.className)==Integer.MAX_VALUE)
-                    fail(assign.token,"ИРК-ТИП-0601","Несовместимое значение элемента Java-массива");
+                JavaInterop.JavaType component=arrayClass.getComponentType();
                 assign.javaArrayComponent=component;
+                if (assign.operator.equals("=")) {
+                    Type actual=expr(assign.value);
+                    if(interop.parameterScore(component,actual,assign.value.className,argHint(assign.value))==Integer.MAX_VALUE)
+                        fail(assign.token,"ИРК-ТИП-0601","Несовместимое значение элемента Java-массива");
+                    applyJavaLiteralNarrowing(assign.value,component,assign.token);
+                    return;
+                }
+                Type elemType = JavaInterop.type(component);
+                Type valType = expr(assign.value);
+                valType = contextualFloatLiteral(assign.value, valType, elemType, assign.token);
+                boolean validCompound = isValidCompoundAssign(elemType, valType, assign.operator);
+                if (!validCompound) fail(assign.token, "ИРК-ТИП-0601", "Недопустимое составное присваивание элементу Java-массива");
+                Symbol rTmp = new Symbol("$irk$arr$" + nextSlot, Type.OBJECT, false, nextSlot++, assign.receiver.className);
+                Symbol iTmp = new Symbol("$irk$idx$" + nextSlot, Type.INT, false, nextSlot++);
+                Symbol vTmp = new Symbol("$irk$val$" + nextSlot, elemType, false, nextSlot, elemType == Type.OBJECT ? component.getName() : null);
+                nextSlot += elemType.slots;
+                symbols.add(rTmp); symbols.add(iTmp); symbols.add(vTmp);
+                assign.receiverTemp = rTmp; assign.indexTemp = iTmp; assign.valueTemp = vTmp;
+                return;
+            }
+            if (irkutElem != null) {
+                if (receiver.nullable()) fail(assign.token, "ИРК-NULL-0001", "Нельзя индексировать nullable-массив");
+                if (expr(assign.index) != Type.INT) fail(assign.token, "ИРК-ТИП-0601", "Индекс массива должен быть целым");
+                if (!assign.operator.equals("=")) fail(assign.token, "ИРК-ТИП-0601", "Составное присваивание недопустимо для массива объектов " + irkutElem);
+                Type actual = expr(assign.value);
+                if ((actual != Type.OBJECT && actual != Type.NULL) || (actual == Type.OBJECT && !classesCompatible(assign.value.className, irkutElem)))
+                    fail(assign.token, "ИРК-ТИП-0601", "Несовместимое значение элемента массива " + irkutElem);
+                assign.javaArrayComponent = interop.load("java.lang.Object");
                 return;
             }
             if(receiver.nullable())fail(assign.token,"ИРК-NULL-0001","Индексное присваивание nullable-коллекции недопустимо без проверки");
@@ -1254,17 +1944,56 @@ public final class SemanticAnalyzer {
             String setter=switch(kind) {case "Список", "Массив"->"установить";case "Словарь"->"положить";
                 default->null;};
             if(setter==null)fail(assign.token,"ИРК-ОБОБ-0002","Множество не поддерживает индексное присваивание");
-            if(assign.value instanceof Ast.ListLiteral list) {
-                GenericTypes.Reference generic=GenericTypes.parse(signature);
-                list.expectedType=(kind.equals("Список")||kind.equals("Массив"))?generic.args().getFirst().canonical():generic.args().get(1).canonical();
+            if(assign.operator.equals("=")) {
+                if(assign.value instanceof Ast.ListLiteral list) {
+                    GenericTypes.Reference generic=GenericTypes.parse(signature);
+                    list.expectedType=(kind.equals("Список")||kind.equals("Массив"))?generic.args().getFirst().canonical():generic.args().get(1).canonical();
+                }
+                assign.lowered=new Ast.MethodCall(assign.token,assign.receiver,setter,
+                    List.of(new Ast.Argument(assign.index.token,null,assign.index),new Ast.Argument(assign.value.token,null,assign.value)));
+                expr(assign.lowered);
+                return;
             }
-            assign.lowered=new Ast.MethodCall(assign.token,assign.receiver,setter,
-                List.of(new Ast.Argument(assign.index.token,null,assign.index),new Ast.Argument(assign.value.token,null,assign.value)));
-            expr(assign.lowered);
+            Type idxType = expr(assign.index);
+            Symbol rTmp = new Symbol("$irk$col$" + nextSlot, receiver, false, nextSlot, assign.receiver.className);
+            rTmp.genericType = assign.receiver.genericType;
+            nextSlot += receiver.slots;
+            Symbol iTmp = new Symbol("$irk$idx$" + nextSlot, idxType, false, nextSlot, assign.index.className);
+            iTmp.genericType = assign.index.genericType;
+            nextSlot += idxType.slots;
+            symbols.add(rTmp); symbols.add(iTmp);
+            assign.receiverTemp = rTmp; assign.indexTemp = iTmp;
+            scopes.add(new HashMap<>());
+            scopes.getLast().put(rTmp.name, rTmp);
+            scopes.getLast().put(iTmp.name, iTmp);
+            try {
+                Ast.Name recvRef = new Ast.Name(assign.token, rTmp.name);
+                Ast.Name idxRef = new Ast.Name(assign.index.token, iTmp.name);
+                Ast.MethodCall getCall = new Ast.MethodCall(assign.token, recvRef, "получить",
+                        List.of(new Ast.Argument(assign.index.token, null, idxRef)));
+                String binOp = assign.operator.substring(0, assign.operator.length() - 1);
+                Ast.Expr combined = new Ast.Binary(assign.token, getCall, binOp, assign.value);
+                GenericTypes.Reference generic = GenericTypes.parse(signature);
+                GenericTypes.Reference valRef = (kind.equals("Список") || kind.equals("Массив"))
+                        ? generic.args().getFirst() : generic.args().get(1);
+                Type elemType = elementType(valRef, assign.token);
+                if (elemType == Type.BYTE || elemType == Type.SHORT || elemType == Type.CHAR) {
+                    combined = new Ast.TypeCast(assign.token, combined, valRef.canonical(), false);
+                }
+                assign.getterCall = getCall;
+                assign.lowered = new Ast.MethodCall(assign.token, recvRef, setter,
+                        List.of(new Ast.Argument(assign.index.token, null, idxRef),
+                                new Ast.Argument(assign.value.token, null, combined)));
+                expr(assign.lowered);
+            } finally {
+                scopes.removeLast();
+            }
             return;
         }
         if (stmt instanceof Ast.ExpressionStmt statement) {
-            if (!(statement.value() instanceof Ast.Call) && !(statement.value() instanceof Ast.MethodCall)) fail(statement.token(), "ИРК-СИН-0001", "Самостоятельным выражением допустим только вызов функции");
+            if (!(statement.value() instanceof Ast.Call) && !(statement.value() instanceof Ast.MethodCall)
+                    && !(statement.value() instanceof Ast.NewObject) && !(statement.value() instanceof Ast.AnonymousClass))
+                fail(statement.token(), "ИРК-СИН-0001", "Самостоятельным выражением допустим только вызов функции или создание объекта");
             expr(statement.value());
             return;
         }
@@ -1274,7 +2003,8 @@ public final class SemanticAnalyzer {
             }
             if(variable.init instanceof Ast.ListLiteral list && variable.declaredType!=null)
                 list.expectedType=variable.declaredType;
-            Type sourceType = variable.init == null ? null : expr(variable.init);
+            Type sourceType = variable.init == null ? null
+                    : analyzeWithTarget(variable.init, variable.declaredType, variable.token);
             Type targetType = variable.declaredType == null || variable.declaredType.equals("число")
                     ? (sourceType == null ? Type.VOID : variable.init.platformNullable ? sourceType.asNullable() : sourceType)
                     : typeOf(variable.declaredType, variable.token);
@@ -1311,15 +2041,39 @@ public final class SemanticAnalyzer {
             Type type = expr(assign.member);
             if(assign.member.collectionSizeProperty)
                 fail(assign.token,"ИРК-ТИП-0602","Размер коллекции доступен только для чтения");
+            if (assign.member.binaryProperty!=null) {
+                var setter=assign.member.binaryProperty.setter();
+                if(setter==null)fail(assign.token,"ИРК-ДОСТ-0001","Свойство доступно только для чтения: "+assign.member.name);
+                Type value=isFunctionalExpr(assign.value)?analyzeFunctional(assign.value,resolveLambdaTargetFromJava(setter.argumentType(0),setter.genericArgumentType(0),null,assign.token)):expr(assign.value);
+                value=contextualFloatLiteral(assign.value,value,type,assign.token);
+                if(assign.operator.equals("=")) {
+                    if(!assignable(value,type) || !classesCompatible(assign.value.className,assign.member.className) || (value!=Type.NULL && !genericAssignable(assign.value,assign.member.genericType,assign.token)) || (!type.nullable() && assign.value.platformNullable))
+                        fail(assign.token,"ИРК-ТИП-0601","Несовместимое присваивание свойству: "+assign.member.name);
+                } else if(!isValidCompoundAssign(type,value,assign.operator))fail(assign.token,"ИРК-ТИП-0601","Недопустимое составное присваивание свойству");
+                return;
+            }
             if (assign.member.javaField!=null) {
                 if(assign.member.javaField.isFinal())
                     fail(assign.token,"ИРК-ДОСТ-0001","Запрещена запись в final-поле Java: "+assign.member.name);
                 if(!assign.operator.equals("="))
                     fail(assign.token,"ИРК-РЕАЛ-0001","Составное присваивание Java-полю пока не поддерживается");
-                Type value=expr(assign.value);
-                Class<?> required=assign.member.javaField.result();
-                if(interop.parameterScore(required,value,assign.value.className)==Integer.MAX_VALUE)
+                JavaInterop.JavaType required=assign.member.javaField.result();
+                Type value = isFunctionalExpr(assign.value)
+                        ? analyzeFunctional(assign.value, resolveLambdaTargetFromJava(required, new JavaInterop.ClassSig(required.getName(), List.of()), null, assign.token))
+                        : expr(assign.value);
+                if(interop.parameterScore(required,value,assign.value.className,argHint(assign.value))==Integer.MAX_VALUE)
                     fail(assign.token,"ИРК-ТИП-0601","Несовместимое значение для Java-поля: "+assign.member.name);
+                String genericField = resolvedJavaGeneric(interop.fieldGenericSignature(assign.member.javaField),
+                    javaMemberBindings(interop.load(assign.member.object.className == null ? "" : assign.member.object.className),
+                        assign.member.object, assign.member.javaField.owner(), assign.token));
+                if (genericField != null) {
+                    Type expected = typeOf(genericField, assign.token);
+                    if (value != Type.NULL && (!javaGenericValueAssignable(value.base(), expected.base()) ||
+                        expected.base()==Type.OBJECT && !classesCompatible(assign.value.className, canonicalClass(genericField, assign.token)) ||
+                        !genericAssignable(assign.value, typeSignature(genericField), assign.token)))
+                        fail(assign.token,"ИРК-ОБОБ-0001","Java generic-поле требует "+genericField);
+                }
+                applyJavaLiteralNarrowing(assign.value,required,assign.token);
                 return;
             }
             FieldSymbol field = assign.member.field;
@@ -1328,14 +2082,18 @@ public final class SemanticAnalyzer {
                     && field.syntax.init==null && assign.operator.equals("=")))
                 fail(assign.token, "ИРК-ТИП-0602", "Поле объявлено через пусть: " + field.name);
             if(assign.value instanceof Ast.ListLiteral list)list.expectedType=assign.member.genericType;
-            Type value = expr(assign.value);
+            String fieldTargetType = assign.member.genericType != null ? assign.member.genericType
+                    : field.syntax.declaredType != null ? field.syntax.declaredType : assign.member.className;
+            Type value = (assign.operator.equals("=") && isFunctionalExpr(assign.value) && fieldTargetType != null)
+                    ? analyzeWithTarget(assign.value, fieldTargetType, assign.token)
+                    : expr(assign.value);
             value=contextualFloatLiteral(assign.value,value,type,assign.token);
             if (assign.operator.equals("=") && (!assignable(value, type) || !classesCompatible(assign.value.className, assign.member.className) || (value!=Type.NULL && !genericAssignable(assign.value,assign.member.genericType,assign.token))))
                 fail(assign.token, "ИРК-ТИП-0601", "Несовместимое присваивание полю: " + field.name);
-            if (!assign.operator.equals("=") && !(type.numeric() && assignable(value,type)
-                    && (!assign.operator.equals("/=") || type==Type.FLOAT || type==Type.DOUBLE))
-                    && !(type == Type.STRING && value == Type.STRING && assign.operator.equals("+=")))
-                fail(assign.token, "ИРК-ТИП-0601", "Недопустимое составное присваивание полю");
+            if (!assign.operator.equals("=")) {
+                boolean validCompound = isValidCompoundAssign(type, value, assign.operator);
+                if (!validCompound) fail(assign.token, "ИРК-ТИП-0601", "Недопустимое составное присваивание полю");
+            }
             return;
         }
         if (stmt instanceof Ast.Assign assign) {
@@ -1355,19 +2113,31 @@ public final class SemanticAnalyzer {
                 fail(assign.token,"ИРК-ТИП-0602","Нельзя переназначить переменную '" + assign.name + "', объявленную через 'пусть' или присвоить ей значение из замыкания");
             assign.symbol = symbol;
             if(assign.value instanceof Ast.ListLiteral list)list.expectedType=symbol.genericType;
-            Type value = expr(assign.value);
+            String assignTargetType = symbol.genericType != null ? symbol.genericType
+                    : symbol.type.base() == Type.FUNCTION ? "(целое32)->целое32" : symbol.className;
+            Type value = (assign.operator.equals("=") && isFunctionalExpr(assign.value) && assignTargetType != null)
+                    ? analyzeWithTarget(assign.value, assignTargetType, assign.token)
+                    : expr(assign.value);
             value=contextualFloatLiteral(assign.value,value,symbol.type,assign.token);
             if (assign.operator.equals("=")) {
                 if (!assignable(value, symbol.type) || !classesCompatible(assign.value.className, symbol.className) || (value!=Type.NULL && !genericAssignable(assign.value,symbol.genericType,assign.token)))
                     fail(assign.token, "ИРК-ТИП-0601", "Несовместимые типы присваивания");
             } else {
-                if (assign.operator.equals("/=")) {
-                    if ((symbol.type != Type.DOUBLE && symbol.type != Type.FLOAT) || !assignable(value,symbol.type))
-                        fail(assign.token, "ИРК-ТИП-0601", "Для /= требуется совместимое дробное64 значение");
-                } else if (!(symbol.type.numeric() && assignable(value,symbol.type))
-                        && !(assign.operator.equals("+=") && symbol.type == Type.STRING)) {
-                    fail(assign.token, "ИРК-ТИП-0601", "Недопустимое составное присваивание");
+                boolean validCompound;
+                if (List.of("<<=", ">>=", ">>>=").contains(assign.operator)) {
+                    validCompound = symbol.type.integral() && value.integral();
+                } else if (List.of("|=", "&=", "^=").contains(assign.operator)) {
+                    validCompound = (symbol.type.integral() && value.integral() && (symbol.type == Type.LONG || value != Type.LONG))
+                            || (symbol.type == Type.BOOL && value == Type.BOOL);
+                } else if (assign.operator.equals("/=")) {
+                    validCompound = (symbol.type == Type.DOUBLE || symbol.type == Type.FLOAT) && assignable(value, symbol.type);
+                } else if (assign.operator.equals("%=")) {
+                    validCompound = symbol.type.integral() && value.integral() && (symbol.type == Type.LONG || value != Type.LONG);
+                } else {
+                    validCompound = (symbol.type.numeric() && assignable(value, symbol.type))
+                            || (assign.operator.equals("+=") && symbol.type == Type.STRING);
                 }
+                if (!validCompound) fail(assign.token, "ИРК-ТИП-0601", "Недопустимое составное присваивание");
             }
             return;
         }
@@ -1418,8 +2188,8 @@ public final class SemanticAnalyzer {
             Type value=expr(thrown.value());
             if(value!=Type.OBJECT || thrown.value().className==null || thrown.value().platformNullable)
                 fail(thrown.token(),"ИРК-ИСКЛ-0001","выбросить требует непустой экземпляр java.lang.Throwable");
-            Class<?> exception=javaClass(thrown.value().className,thrown.token());
-            if(exception==null || !java.lang.Throwable.class.isAssignableFrom(exception))
+            JavaInterop.JavaType exception=javaClass(thrown.value().className,thrown.token());
+            if(exception==null || !interop.isAssignable(interop.load("java.lang.Throwable"), exception))
                 fail(thrown.token(),"ИРК-ИСКЛ-0001","Недопустимый тип исключения: "+thrown.value().className);
             return;
         }
@@ -1430,20 +2200,20 @@ public final class SemanticAnalyzer {
                 Ast.Var var=findUsingVar(use.lowered,resource.name());
                 if(var==null || var.symbol.type.base()!=Type.OBJECT || var.symbol.type.nullable())
                     fail(resource.token(),"ИРК-РЕС-0001","Ресурс должен иметь непустой ссылочный тип AutoCloseable");
-                Class<?> cls=javaClass(var.symbol.className,resource.token());
-                if(cls==null || !AutoCloseable.class.isAssignableFrom(cls))
+                JavaInterop.JavaType cls=javaClass(var.symbol.className,resource.token());
+                if(cls==null || !interop.isAssignable(interop.load("java.lang.AutoCloseable"), cls))
                     fail(resource.token(),"ИРК-РЕС-0001","Ресурс должен реализовывать java.lang.AutoCloseable");
             }
             return;
         }
         if (stmt instanceof Ast.TryCatch attempt) {
             block(attempt.body);
-            java.util.List<Class<?>> previous=new ArrayList<>();
+            java.util.List<JavaInterop.JavaType> previous=new ArrayList<>();
             for(Ast.Catch handler:attempt.catches) {
-                Class<?> cls=javaClass(handler.typeName,handler.token);
-                if(cls==null || !java.lang.Throwable.class.isAssignableFrom(cls))
+                JavaInterop.JavaType cls=javaClass(handler.typeName,handler.token);
+                if(cls==null || !interop.isAssignable(interop.load("java.lang.Throwable"), cls))
                     fail(handler.token,"ИРК-ИСКЛ-0001","поймать требует тип-наследник java.lang.Throwable");
-                for(Class<?> prior:previous) if(prior.isAssignableFrom(cls))
+                for(JavaInterop.JavaType prior:previous) if(interop.isAssignable(prior, cls))
                     fail(handler.token,"ИРК-ИСКЛ-0002","Недостижимый поймать: "+cls.getName());
                 previous.add(cls);
                 handler.jvmClass=cls.getName().replace('.','/');
@@ -1491,13 +2261,62 @@ public final class SemanticAnalyzer {
         }
         if (stmt instanceof Ast.ForEach loop) {
             Type collection=expr(loop.collection);
+            if (collection.nullable() || loop.collection.platformNullable)
+                fail(loop.token, "ИРК-NULL-0001", "Перебор nullable-коллекции или Java-массива требует проверки на пусто");
+            JavaInterop.JavaType arrayClass = collection == Type.OBJECT && loop.collection.className != null
+                    ? interop.load(loop.collection.className) : null;
+            if (arrayClass != null && arrayClass.isArray()) {
+                JavaInterop.JavaType component = arrayClass.getComponentType();
+                Type itemType = JavaInterop.type(component);
+                String itemClass = itemType.base() == Type.OBJECT ? component.getName() : null;
+                loop.javaArrayComponent = component;
+                scopes.add(new HashMap<>());
+                try {
+                    Symbol variable = new Symbol(loop.name, itemType, false, nextSlot, itemClass);
+                    nextSlot += itemType.slots;
+                    scopes.getLast().put(loop.name, variable); symbols.add(variable); loop.variable = variable;
+                    Symbol arrRef = new Symbol("$irk$arr$" + nextSlot, Type.OBJECT, false, nextSlot++, loop.collection.className);
+                    symbols.add(arrRef); loop.iterator = arrRef;
+                    Symbol index = new Symbol("$irk$arrayIndex$" + nextSlot, Type.INT, false, nextSlot++);
+                    symbols.add(index); loop.index = index;
+                    loopDepth++;
+                    try { block(loop.body); } finally { loopDepth--; }
+                } finally { scopes.removeLast(); }
+                return;
+            }
+            String irkutElem = collection == Type.OBJECT ? irkutArrayElement(loop.collection.className) : null;
+            if (irkutElem != null) {
+                loop.irkutArrayElementClass = irkutElem;
+                scopes.add(new HashMap<>());
+                try {
+                    Symbol variable = new Symbol(loop.name, Type.OBJECT, false, nextSlot++, irkutElem);
+                    scopes.getLast().put(loop.name, variable); symbols.add(variable); loop.variable = variable;
+                    Symbol arrRef = new Symbol("$irk$arr$" + nextSlot, Type.OBJECT, false, nextSlot++, loop.collection.className);
+                    symbols.add(arrRef); loop.iterator = arrRef;
+                    Symbol index = new Symbol("$irk$arrayIndex$" + nextSlot, Type.INT, false, nextSlot++);
+                    symbols.add(index); loop.index = index;
+                    loopDepth++;
+                    try { block(loop.body); } finally { loopDepth--; }
+                } finally { scopes.removeLast(); }
+                return;
+            }
             String generic=loop.collection.genericType;
-            if(collection!=Type.OBJECT || generic==null)
-                fail(loop.token,"ИРК-ЦИКЛ-0002","для ... в принимает Список<T>, Массив<T> или Множество<T>");
-            GenericTypes.Reference ref=GenericTypes.parse(generic);
-            if(!java.util.Set.of("Список","Массив","Множество").contains(ref.shortName()) || ref.args().size()!=1)
-                fail(loop.token,"ИРК-ЦИКЛ-0002","Неподдерживаемая коллекция для перебора: "+generic);
-            GenericTypes.Reference item=ref.args().getFirst();
+            GenericTypes.Reference ref=generic==null?null:GenericTypes.parse(generic);
+            boolean standard=ref!=null && java.util.Set.of("Список","Массив","Множество").contains(ref.shortName()) && ref.args().size()==1;
+            GenericTypes.Reference item;
+            if(collection==Type.OBJECT && standard) item=ref.args().getFirst();
+            else {
+                List<JavaTypeView> views=new ArrayList<>();
+                if(collection==Type.OBJECT && arrayClass!=null)
+                    collectJavaViews(arrayClass,javaArguments(generic,Map.of(),loop.token),views,new HashSet<>());
+                else if(collection==Type.OBJECT && loop.collection.className!=null) {
+                    ClassSymbol own=ownClassSilent(loop.collection.className);
+                    if(own!=null)collectOwnJavaViews(own,classBindings(generic,own,loop.token),views,new HashSet<>(),new HashSet<>());
+                }
+                JavaTypeView iterable=views.stream().filter(v->v.owner().getName().equals("java.lang.Iterable")).findFirst().orElse(null);
+                if(iterable==null)fail(loop.token,"ИРК-ЦИКЛ-0002","Перебор требует коллекцию, массив или Java Iterable: "+loop.collection.className);
+                item=GenericTypes.parse(iterable.bindings().getOrDefault("T","java.lang.Object"));
+            }
             Type itemType=elementType(item,loop.token);
             scopes.add(new HashMap<>());
             try {
@@ -1507,7 +2326,7 @@ public final class SemanticAnalyzer {
                 scopes.getLast().put(loop.name,variable);symbols.add(variable);loop.variable=variable;
                 Symbol iterator=new Symbol("$irk$iterator$"+nextSlot,Type.OBJECT,false,nextSlot++);
                 symbols.add(iterator);loop.iterator=iterator;
-                if (ref.shortName().equals("Массив")) {
+                if (standard && ref.shortName().equals("Массив")) {
                     Symbol index=new Symbol("$irk$arrayIndex$"+nextSlot,Type.INT,false,nextSlot++);
                     symbols.add(index);loop.index=index;
                 }
@@ -1517,6 +2336,22 @@ public final class SemanticAnalyzer {
             return;
         }
         if (stmt instanceof Ast.Block block) block(block);
+    }
+
+    private boolean isValidCompoundAssign(Type target, Type value, String operator) {
+        if (List.of("<<=", ">>=", ">>>=").contains(operator)) {
+            return target.integral() && value.integral();
+        } else if (List.of("|=", "&=", "^=").contains(operator)) {
+            return (target.integral() && value.integral() && (target == Type.LONG || value != Type.LONG))
+                    || (target == Type.BOOL && value == Type.BOOL);
+        } else if (operator.equals("/=")) {
+            return (target == Type.FLOAT || target == Type.DOUBLE) && assignable(value, target);
+        } else if (operator.equals("%=")) {
+            return target.integral() && value.integral() && (target == Type.LONG || value != Type.LONG);
+        } else {
+            return (target.numeric() && assignable(value, target))
+                    || (target == Type.STRING && operator.equals("+="));
+        }
     }
 
     private Symbol refinedByNullCheck(Ast.Expr condition,boolean trueBranch) {
@@ -1550,28 +2385,62 @@ public final class SemanticAnalyzer {
     }
 
     private void collectCaptures(Ast.Expr expression, java.util.Set<Symbol> locals,
-                                 java.util.LinkedHashSet<Symbol> captured) {
+                                 java.util.LinkedHashSet<Symbol> captured, Symbol enclosingReceiver) {
+        if (expression == null) return;
         if (expression instanceof Ast.Name name) {
-            if(name.symbol!=null && !locals.contains(name.symbol)) captured.add(name.symbol);
+            if (name.name.equals("родитель") && enclosingReceiver != null && !locals.contains(enclosingReceiver)) {
+                captured.add(enclosingReceiver);
+            } else if (name.field != null && !name.field.staticMember && enclosingReceiver != null && !locals.contains(enclosingReceiver)) {
+                captured.add(enclosingReceiver);
+            } else if (name.symbol != null && !locals.contains(name.symbol)) {
+                captured.add(name.symbol.flowSource != null ? name.symbol.flowSource : name.symbol);
+            }
         } else if (expression instanceof Ast.Call call) {
             if (call.callee != null && !locals.contains(call.callee)) captured.add(call.callee);
-            for (Ast.Argument argument : call.arguments) collectCaptures(argument.value(), locals, captured);
+            for (Ast.Argument argument : call.arguments) collectCaptures(argument.value(), locals, captured, enclosingReceiver);
         } else if (expression instanceof Ast.MethodCall call) {
-            collectCaptures(call.object,locals,captured);
-            for(Ast.Argument argument:call.arguments)collectCaptures(argument.value(),locals,captured);
+            collectCaptures(call.object,locals,captured,enclosingReceiver);
+            for(Ast.Argument argument:call.arguments)collectCaptures(argument.value(),locals,captured,enclosingReceiver);
         } else if (expression instanceof Ast.Member member) {
-            collectCaptures(member.object,locals,captured);
+            collectCaptures(member.object,locals,captured,enclosingReceiver);
         } else if (expression instanceof Ast.NewObject object) {
-            for(Ast.Argument argument:object.arguments)collectCaptures(argument.value(),locals,captured);
+            for(Ast.Argument argument:object.arguments)collectCaptures(argument.value(),locals,captured,enclosingReceiver);
         } else if (expression instanceof Ast.ListLiteral list) {
-            for(Ast.Expr item:list.items)collectCaptures(item,locals,captured);
+            for(Ast.Expr item:list.items)collectCaptures(item,locals,captured,enclosingReceiver);
         } else if (expression instanceof Ast.Interpolated formatted) {
-            for(Ast.Expr part:formatted.parts)collectCaptures(part,locals,captured);
+            for(Ast.Expr part:formatted.parts)collectCaptures(part,locals,captured,enclosingReceiver);
         } else if (expression instanceof Ast.Unary unary) {
-            collectCaptures(unary.value, locals, captured);
+            collectCaptures(unary.value, locals, captured, enclosingReceiver);
         } else if (expression instanceof Ast.Binary binary) {
-            collectCaptures(binary.left, locals, captured);
-            collectCaptures(binary.right, locals, captured);
+            collectCaptures(binary.left, locals, captured, enclosingReceiver);
+            collectCaptures(binary.right, locals, captured, enclosingReceiver);
+        } else if (expression instanceof Ast.TypeTest test) {
+            collectCaptures(test.value, locals, captured, enclosingReceiver);
+        } else if (expression instanceof Ast.TypeCast cast) {
+            collectCaptures(cast.value, locals, captured, enclosingReceiver);
+        } else if (expression instanceof Ast.WhenExpr when) {
+            collectCaptures(when.subject, locals, captured, enclosingReceiver);
+            for (Ast.WhenCase c : when.cases) {
+                for (Ast.WhenPattern p : c.patterns) if (!p.typeCheck) collectCaptures(p.value, locals, captured, enclosingReceiver);
+                if (c.blockBody != null) collectStatementCaptures(c.blockBody, locals, captured, enclosingReceiver);
+                if (c.exprBody != null) collectCaptures(c.exprBody, locals, captured, enclosingReceiver);
+            }
+        } else if (expression instanceof Ast.AnonymousClass anon) {
+            for (Ast.Argument arg : anon.superArguments) collectCaptures(arg.value(), locals, captured, enclosingReceiver);
+            for (Symbol sym : anon.captures) {
+                if (!locals.contains(sym)) captured.add(sym);
+            }
+        } else if (expression instanceof Ast.MethodRef mref) {
+            if (mref.boundReceiverExpr != null) collectCaptures(mref.boundReceiverExpr, locals, captured, enclosingReceiver);
+            if (mref.desugared != null) {
+                for (Symbol sym : mref.desugared.captures) {
+                    if (sym != mref.boundReceiverTemp && !locals.contains(sym)) captured.add(sym);
+                }
+            }
+        } else if (expression instanceof Ast.Lambda nested) {
+            for (Symbol sym : nested.captures) {
+                if (!locals.contains(sym)) captured.add(sym);
+            }
         }
     }
 
@@ -1581,121 +2450,842 @@ public final class SemanticAnalyzer {
             if(statement instanceof Ast.Return ret && ret.value()!=null)return true;
             if(statement instanceof Ast.If condition && (lambdaHasValueReturn(condition.thenBlock()) ||
                     lambdaHasValueReturn(condition.elseBlock())))return true;
+            if(statement instanceof Ast.While loop && lambdaHasValueReturn(loop.body()))return true;
+            if(statement instanceof Ast.ForRange loop && lambdaHasValueReturn(loop.body))return true;
+            if(statement instanceof Ast.ForEach loop && lambdaHasValueReturn(loop.body))return true;
+            if(statement instanceof Ast.WhenStmt when) {
+                for (Ast.WhenCase c : when.cases) if (lambdaHasValueReturn(c.blockBody)) return true;
+            }
+            if(statement instanceof Ast.TryCatch tc) {
+                if (lambdaHasValueReturn(tc.body)) return true;
+                for (Ast.Catch c : tc.catches) if (lambdaHasValueReturn(c.body)) return true;
+                if (lambdaHasValueReturn(tc.finallyBlock)) return true;
+            }
+            if(statement instanceof Ast.Using u && lambdaHasValueReturn(u.lowered != null ? u.lowered : u.body)) return true;
             if(statement instanceof Ast.Block nested && lambdaHasValueReturn(nested))return true;
         }
         return false;
     }
 
     private void collectStatementCaptures(Ast.Stmt stmt,java.util.Set<Symbol> locals,
-                                          java.util.LinkedHashSet<Symbol> captures) {
-        if(stmt instanceof Ast.Var var && var.init != null)collectCaptures(var.init,locals,captures);
+                                          java.util.LinkedHashSet<Symbol> captures, Symbol enclosingReceiver) {
+        if (stmt == null) return;
+        if(stmt instanceof Ast.Var var && var.init != null)collectCaptures(var.init,locals,captures,enclosingReceiver);
         else if(stmt instanceof Ast.Assign assign){
+            if(assign.field!=null && !assign.field.staticMember && enclosingReceiver!=null && !locals.contains(enclosingReceiver))
+                captures.add(enclosingReceiver);
             if(assign.symbol!=null && !locals.contains(assign.symbol))captures.add(assign.symbol);
-            collectCaptures(assign.value,locals,captures);
+            collectCaptures(assign.value,locals,captures,enclosingReceiver);
         }
-        else if(stmt instanceof Ast.Return ret && ret.value()!=null)collectCaptures(ret.value(),locals,captures);
-        else if(stmt instanceof Ast.ExpressionStmt expr)collectCaptures(expr.value(),locals,captures);
+        else if(stmt instanceof Ast.MemberAssign assign) {
+            collectCaptures(assign.member, locals, captures, enclosingReceiver);
+            collectCaptures(assign.value, locals, captures, enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.IndexAssign assign) {
+            if (assign.receiverTemp != null) {
+                collectCaptures(assign.receiver, locals, captures, enclosingReceiver);
+                collectCaptures(assign.index, locals, captures, enclosingReceiver);
+                collectCaptures(assign.value, locals, captures, enclosingReceiver);
+            } else if (assign.lowered != null) {
+                collectCaptures(assign.lowered, locals, captures, enclosingReceiver);
+            } else {
+                collectCaptures(assign.receiver, locals, captures, enclosingReceiver);
+                collectCaptures(assign.index, locals, captures, enclosingReceiver);
+                collectCaptures(assign.value, locals, captures, enclosingReceiver);
+            }
+        }
+        else if(stmt instanceof Ast.ThisCall tc) {
+            for (Ast.Argument arg : tc.arguments()) collectCaptures(arg.value(), locals, captures, enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.SuperCall sc) {
+            for (Ast.Argument arg : sc.arguments()) collectCaptures(arg.value(), locals, captures, enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.WhenStmt when) {
+            collectCaptures(when.subject, locals, captures, enclosingReceiver);
+            for (Ast.WhenCase c : when.cases) {
+                for (Ast.WhenPattern p : c.patterns) if (!p.typeCheck) collectCaptures(p.value, locals, captures, enclosingReceiver);
+                if (c.blockBody != null) collectStatementCaptures(c.blockBody, locals, captures, enclosingReceiver);
+                if (c.exprBody != null) collectCaptures(c.exprBody, locals, captures, enclosingReceiver);
+            }
+        }
+        else if(stmt instanceof Ast.Return ret && ret.value()!=null)collectCaptures(ret.value(),locals,captures,enclosingReceiver);
+        else if(stmt instanceof Ast.Throw thrown)collectCaptures(thrown.value(),locals,captures,enclosingReceiver);
+        else if(stmt instanceof Ast.ExpressionStmt expr)collectCaptures(expr.value(),locals,captures,enclosingReceiver);
         else if(stmt instanceof Ast.Print print){
-            if(print.value()!=null)collectCaptures(print.value(),locals,captures);
-            if(print.end()!=null)collectCaptures(print.end(),locals,captures);
+            if(print.value()!=null)collectCaptures(print.value(),locals,captures,enclosingReceiver);
+            if(print.end()!=null)collectCaptures(print.end(),locals,captures,enclosingReceiver);
         }
         else if(stmt instanceof Ast.If condition){
-            collectCaptures(condition.condition(),locals,captures);
-            collectStatementCaptures(condition.thenBlock(),locals,captures);
-            if(condition.elseBlock()!=null)collectStatementCaptures(condition.elseBlock(),locals,captures);
+            collectCaptures(condition.condition(),locals,captures,enclosingReceiver);
+            collectStatementCaptures(condition.thenBlock(),locals,captures,enclosingReceiver);
+            if(condition.elseBlock()!=null)collectStatementCaptures(condition.elseBlock(),locals,captures,enclosingReceiver);
         }
         else if(stmt instanceof Ast.While loop){
-            collectCaptures(loop.condition(),locals,captures);
-            collectStatementCaptures(loop.body(),locals,captures);
+            collectCaptures(loop.condition(),locals,captures,enclosingReceiver);
+            collectStatementCaptures(loop.body(),locals,captures,enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.ForRange loop){
+            collectCaptures(loop.first,locals,captures,enclosingReceiver);
+            collectCaptures(loop.last,locals,captures,enclosingReceiver);
+            collectStatementCaptures(loop.body,locals,captures,enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.ForEach loop){
+            collectCaptures(loop.collection,locals,captures,enclosingReceiver);
+            collectStatementCaptures(loop.body,locals,captures,enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.TryCatch tc){
+            collectStatementCaptures(tc.body,locals,captures,enclosingReceiver);
+            for(Ast.Catch c : tc.catches) collectStatementCaptures(c.body,locals,captures,enclosingReceiver);
+            if(tc.finallyBlock!=null)collectStatementCaptures(tc.finallyBlock,locals,captures,enclosingReceiver);
+        }
+        else if(stmt instanceof Ast.Using using){
+            if (using.lowered != null) collectStatementCaptures(using.lowered, locals, captures, enclosingReceiver);
+            else {
+                for (Ast.Resource r : using.resources) collectCaptures(r.initialValue(), locals, captures, enclosingReceiver);
+                collectStatementCaptures(using.body, locals, captures, enclosingReceiver);
+            }
         }
         else if(stmt instanceof Ast.Block block){
-            for(Ast.Stmt inside:block.statements())collectStatementCaptures(inside,locals,captures);
+            for(Ast.Stmt inside:block.statements())collectStatementCaptures(inside,locals,captures,enclosingReceiver);
         }
     }
 
-    private Type analyzeLambda(Ast.Lambda lambda) {
-        if(lambda.parameters.size()>2)
-            fail(lambda.token,"ИРК-РЕАЛ-0001","Лямбды пока поддерживают до двух параметров целое32");
-        for(Ast.Parameter parameter:lambda.parameters)
-            if(parameter.typeName!=null && !parameter.typeName.equals("целое32"))
-                fail(parameter.token,"ИРК-РЕАЛ-0001","Параметры лямбды текущего профиля должны быть целое32");
-        List<Map<String,Symbol>> savedScopes=scopes;
-        List<Symbol> savedSymbols=symbols;
-        int savedSlot=nextSlot;
-        FunctionSymbol savedFunction=currentFunction;
-        List<Type> savedReturns=returnTypes;
-        java.util.List<String> savedReturnClasses=returnClasses,savedReturnGenerics=returnGenerics;
-        boolean savedCleanup=hasCleanup;
-        scopes=new ArrayList<>(savedScopes);
-        scopes.add(new HashMap<>());
-        symbols=new ArrayList<>();nextSlot=0;
-        try {
-            lambda.generatedName="$irk$lambda$"+lambdaOrder.size();
-            lambdaOrder.add(lambda);
-            if(currentClass!=null)currentClass.lambdas.add(lambda);
-            for(Ast.Parameter parameter:lambda.parameters){
-                if(scopes.getLast().containsKey(parameter.name))
-                    fail(parameter.token,"ИРК-ИМЯ-0002","Повторный параметр лямбды: "+parameter.name);
-                Symbol symbol=new Symbol(parameter.name,Type.INT,false,nextSlot++);
-                scopes.getLast().put(parameter.name,symbol);
-                symbols.add(symbol);parameter.symbol=symbol;
-            }
-            if(!lambda.parameters.isEmpty())lambda.parameterSymbol=lambda.parameters.getFirst().symbol;
-            Type targetReturn;
-            if(lambda.blockBody!=null) {
-                targetReturn=lambdaHasValueReturn(lambda.blockBody)?Type.INT:Type.VOID;
-                Ast.Function synthetic=new Ast.Function(lambda.token,lambda.generatedName,List.of(),
-                        targetReturn==Type.VOID?"ничего":"целое32",lambda.blockBody,null);
-                currentFunction=new FunctionSymbol(synthetic,List.of(),targetReturn);
-                returnTypes=new ArrayList<>();returnClasses=new ArrayList<>();returnGenerics=new ArrayList<>();
-                hasCleanup=false;
-                for(Ast.Stmt statement:lambda.blockBody.statements())analyze(statement);
-                ControlFlow.Result flow=new ControlFlow().analyze(lambda.blockBody);
-                if(flow.unreachable()!=null)fail(flow.unreachable(),"ИРК-ПОТОК-0001","Недостижимая инструкция лямбды");
-                if(targetReturn!=Type.VOID && flow.canFallThrough())
-                    fail(lambda.token,"ИРК-ФУН-0001","Не все пути лямбды возвращают значение");
-                if(hasCleanup)fail(lambda.token,"ИРК-РЕАЛ-0001","Лямбда с наконец пока не поддерживается");
-            } else targetReturn=expr(lambda.body);
-            if(targetReturn!=Type.INT && targetReturn!=Type.VOID)
-                fail(lambda.token,"ИРК-РЕАЛ-0001","Результат лямбды текущего профиля должен быть целое32 или ничего");
-            int arity=lambda.parameters.size();
-            if(arity==2 && targetReturn==Type.VOID)
-                fail(lambda.token,"ИРК-РЕАЛ-0001","Лямбда (целое32,целое32)->ничего пока не поддерживается");
-            lambda.resultType=targetReturn;
-            lambda.samInterface=arity==0?(targetReturn==Type.VOID?"java/lang/Runnable":"java/util/function/IntSupplier"):
-                arity==1?(targetReturn==Type.VOID?"java/util/function/IntConsumer":"java/util/function/IntUnaryOperator"):
-                "java/util/function/IntBinaryOperator";
-            lambda.samMethod=arity==0?(targetReturn==Type.VOID?"run":"getAsInt"):
-                arity==1?(targetReturn==Type.VOID?"accept":"applyAsInt"):"applyAsInt";
-            java.util.LinkedHashSet<Symbol> captures=new java.util.LinkedHashSet<>();
-            if(currentClass!=null && savedFunction!=null && !savedFunction.staticMember) {
-                Symbol receiver=null;
-                for(int i=savedScopes.size()-1;i>=0;i--)if(savedScopes.get(i).containsKey("это")){
-                    receiver=savedScopes.get(i).get("это");break;
+    private record LambdaTarget(
+            String samInterface,
+            String samMethod,
+            String erasedDescriptor,
+            List<Type> paramTypes,
+            List<String> paramClasses,
+            List<String> paramGenerics,
+            List<String> paramJvmDescs,
+            Type returnType,
+            String returnClass,
+            String returnGeneric,
+            String returnJvmDesc,
+            boolean erasedReturnIsPrimitive,
+            boolean erasedReturnIsVoid,
+            boolean returnTypeUnconstrained,
+            boolean isIrkutFunctionType,
+            String targetClassName,
+            String targetGenericType
+    ) {}
+
+    private static Type unboxWrapperType(JavaInterop.JavaType cls) {
+        if (cls == null) return null;
+        return switch (cls.getName()) {
+            case "java.lang.Byte" -> Type.BYTE;
+            case "java.lang.Short" -> Type.SHORT;
+            case "java.lang.Character" -> Type.CHAR;
+            case "java.lang.Integer" -> Type.INT;
+            case "java.lang.Long" -> Type.LONG;
+            case "java.lang.Float" -> Type.FLOAT;
+            case "java.lang.Double" -> Type.DOUBLE;
+            case "java.lang.Boolean" -> Type.BOOL;
+            default -> null;
+        };
+    }
+
+    private static String boxedJvmDescriptor(Type type) {
+        return switch (type.base()) {
+            case BYTE -> "Ljava/lang/Byte;";
+            case SHORT -> "Ljava/lang/Short;";
+            case CHAR -> "Ljava/lang/Character;";
+            case INT -> "Ljava/lang/Integer;";
+            case LONG -> "Ljava/lang/Long;";
+            case FLOAT -> "Ljava/lang/Float;";
+            case DOUBLE -> "Ljava/lang/Double;";
+            case BOOL -> "Ljava/lang/Boolean;";
+            case STRING -> "Ljava/lang/String;";
+            case FUNCTION -> "Ljava/util/function/IntUnaryOperator;";
+            default -> "Ljava/lang/Object;";
+        };
+    }
+
+    private String jvmDescriptorForSemantic(Type type, String className, boolean boxPrimitive) {
+        if (type == Type.VOID) return "V";
+        if (type.nullable()) return type.base() == Type.OBJECT ? jvmObjectDescriptor(className) : boxedJvmDescriptor(type);
+        if (type.numeric() || type == Type.CHAR || type == Type.BOOL) {
+            return boxPrimitive ? boxedJvmDescriptor(type) : type.descriptor;
+        }
+        if (type == Type.STRING) return "Ljava/lang/String;";
+        if (type == Type.FUNCTION) return "Ljava/util/function/IntUnaryOperator;";
+        if (type == Type.OBJECT) return jvmObjectDescriptor(className);
+        return "Ljava/lang/Object;";
+    }
+
+    private String jvmObjectDescriptor(String className) {
+        if (className == null || className.isEmpty()) return "Ljava/lang/Object;";
+        if (className.startsWith("[")) return className.replace('.', '/');
+        ClassSymbol own = ownClassSilent(className);
+        if (own != null) {
+            String internal = (own.syntax.module.isEmpty() ? "" : own.syntax.module.replace('.', '/') + "/") + own.syntax.name;
+            return "L" + internal + ";";
+        }
+        return "L" + className.replace('.', '/') + ";";
+    }
+
+    private JavaInterop.GenericSig irkutArgToGenericSig(GenericTypes.Reference ref, Token token) {
+        if (ref == null) return new JavaInterop.ClassSig("java.lang.Object", List.of());
+        String base = ref.name();
+        if (ref.args().isEmpty()) {
+            return switch (base) {
+                case "байт" -> new JavaInterop.ClassSig("java.lang.Byte", List.of());
+                case "целое16" -> new JavaInterop.ClassSig("java.lang.Short", List.of());
+                case "символ" -> new JavaInterop.ClassSig("java.lang.Character", List.of());
+                case "целое32" -> new JavaInterop.ClassSig("java.lang.Integer", List.of());
+                case "целое64" -> new JavaInterop.ClassSig("java.lang.Long", List.of());
+                case "дробное32" -> new JavaInterop.ClassSig("java.lang.Float", List.of());
+                case "дробное64" -> new JavaInterop.ClassSig("java.lang.Double", List.of());
+                case "логическое" -> new JavaInterop.ClassSig("java.lang.Boolean", List.of());
+                case "строка" -> new JavaInterop.ClassSig("java.lang.String", List.of());
+                default -> {
+                    JavaInterop.JavaType ext = javaClass(base, token);
+                    yield new JavaInterop.ClassSig(ext != null ? ext.getName() : "java.lang.Object", List.of());
                 }
-                if(receiver!=null)captures.add(receiver);
+            };
+        }
+        JavaInterop.JavaType raw = javaClass(base, token);
+        if (raw == null) return new JavaInterop.ClassSig("java.lang.Object", List.of());
+        List<JavaInterop.GenericSig> args = new ArrayList<>(ref.args().size());
+        for (GenericTypes.Reference arg : ref.args()) args.add(irkutArgToGenericSig(arg, token));
+        return new JavaInterop.ClassSig(raw.getName(), List.copyOf(args));
+    }
+
+    private java.util.Map<String, JavaInterop.GenericSig> javaReceiverBindings(
+            JavaInterop.JavaType receiverClass, String receiverGenericType, Token token) {
+        if (receiverClass == null || receiverGenericType == null) return java.util.Map.of();
+        GenericTypes.Reference parsed;
+        try { parsed = GenericTypes.parse(receiverGenericType); }
+        catch (IllegalArgumentException ex) { return java.util.Map.of(); }
+        if (parsed.args().isEmpty()) return java.util.Map.of();
+        List<JavaInterop.GenericSig> args = new ArrayList<>(parsed.args().size());
+        for (GenericTypes.Reference arg : parsed.args()) args.add(irkutArgToGenericSig(arg, token));
+        JavaInterop.GenericSig synthetic = new JavaInterop.ClassSig(receiverClass.getName(), List.copyOf(args));
+        return interop.collectTypeVarBindings(synthetic, null);
+    }
+
+    private LambdaTarget resolveLambdaTargetFromName(String typeName, Token token) {
+        if (typeName == null || typeName.isBlank()) return null;
+        String base = typeName.endsWith("?") ? typeName.substring(0, typeName.length() - 1) : typeName;
+        if (base.equals("(целое32)->целое32")) {
+            return new LambdaTarget("java/util/function/IntUnaryOperator", "applyAsInt", "(I)I",
+                    List.of(Type.INT), java.util.Collections.singletonList(null), java.util.Collections.singletonList(null),
+                    List.of("I"), Type.INT, null, null, "I", true, false, false, true, null, null);
+        }
+        if (base.equals("()->ничего")) {
+            return new LambdaTarget("java/lang/Runnable", "run", "()V",
+                    List.of(), List.of(), List.of(), List.of(),
+                    Type.VOID, null, null, "V", true, true, false, false, "java.lang.Runnable", null);
+        }
+        if (base.equals("()->целое32")) {
+            return new LambdaTarget("java/util/function/IntSupplier", "getAsInt", "()I",
+                    List.of(), List.of(), List.of(), List.of(),
+                    Type.INT, null, null, "I", true, false, false, false, "java.util.function.IntSupplier", null);
+        }
+        if (base.equals("(целое32)->ничего")) {
+            return new LambdaTarget("java/util/function/IntConsumer", "accept", "(I)V",
+                    List.of(Type.INT), java.util.Collections.singletonList(null), java.util.Collections.singletonList(null),
+                    List.of("I"), Type.VOID, null, null, "V", true, true, false, false, "java.util.function.IntConsumer", null);
+        }
+        if (base.equals("(целое32,целое32)->целое32")) {
+            return new LambdaTarget("java/util/function/IntBinaryOperator", "applyAsInt", "(II)I",
+                    List.of(Type.INT, Type.INT), java.util.Arrays.asList(null, null), java.util.Arrays.asList(null, null),
+                    List.of("I", "I"), Type.INT, null, null, "I", true, false, false, false, "java.util.function.IntBinaryOperator", null);
+        }
+        GenericTypes.Reference ref;
+        try { ref = GenericTypes.parse(base); }
+        catch (IllegalArgumentException ex) { return null; }
+
+        ClassSymbol own = ownClassSilent(ref.name());
+        if (own != null && own.syntax.interfaceType) {
+            return resolveLambdaTargetFromIrkutInterface(own, base, token);
+        }
+        JavaInterop.JavaType ext = javaClass(ref.name(), token);
+        if (ext != null && ext.isInterface()) {
+            JavaInterop.GenericSig genericSig = irkutArgToGenericSig(ref, token);
+            LambdaTarget resolved = resolveLambdaTargetFromJava(ext, genericSig, null, token);
+            if (resolved != null && !ref.args().isEmpty()) {
+                return new LambdaTarget(resolved.samInterface(), resolved.samMethod(), resolved.erasedDescriptor(),
+                        resolved.paramTypes(), resolved.paramClasses(), resolved.paramGenerics(), resolved.paramJvmDescs(),
+                        resolved.returnType(), resolved.returnClass(), resolved.returnGeneric(), resolved.returnJvmDesc(),
+                        resolved.erasedReturnIsPrimitive(), resolved.erasedReturnIsVoid(), resolved.returnTypeUnconstrained(),
+                        resolved.isIrkutFunctionType(), resolved.targetClassName(), typeSignature(base));
             }
-            java.util.Set<Symbol> localSet=new java.util.HashSet<>(symbols);
-            if(lambda.blockBody!=null)collectStatementCaptures(lambda.blockBody,localSet,captures);
-            else collectCaptures(lambda.body,localSet,captures);
-            for(Symbol captured:captures)if(captured.mutable){
-                if(captured.type!=Type.INT && captured.type!=Type.BOOL)
-                    fail(lambda.token,"ИРК-РЕАЛ-0001","Изменяемый захват пока поддерживает целое32 и логическое: "+captured.name);
-                captured.mutableCapture=true;
+            return resolved;
+        }
+        return null;
+    }
+
+    private LambdaTarget resolveLambdaTargetFromIrkutInterface(ClassSymbol iface, String writtenType, Token token) {
+        java.util.Map<String, FunctionSymbol> abstracts = new java.util.LinkedHashMap<>();
+        java.util.Set<ClassSymbol> hierarchy = new java.util.LinkedHashSet<>();
+        hierarchy.add(iface);
+        collectInterfaces(iface, hierarchy, new java.util.HashSet<>());
+        for (ClassSymbol current : hierarchy) {
+            for (List<FunctionSymbol> list : current.methods.values()) {
+                for (FunctionSymbol fn : list) {
+                    if (fn.staticMember) continue;
+                    String sig = fn.syntax.name + fn.descriptor();
+                    if (fn.syntax.abstractMethod) abstracts.putIfAbsent(sig, fn);
+                    else abstracts.remove(sig);
+                }
             }
-            lambda.captures=List.copyOf(captures);
-            if(lambda.blockBody!=null)new DefiniteAssignment(sourceNow()).verify(lambda.blockBody,symbols);
-            else new DefiniteAssignment(sourceNow()).verifyExpression(lambda.body,symbols);
-            lambda.locals=List.copyOf(symbols);
-            lambda.maxLocals=nextSlot;
-            lambda.type=arity==1 && targetReturn==Type.INT?Type.FUNCTION:Type.OBJECT;
-            lambda.className=lambda.type==Type.OBJECT?lambda.samInterface.replace('/','.'):null;
+        }
+        if (abstracts.size() != 1) return null;
+        FunctionSymbol sam = abstracts.values().iterator().next();
+        if (sam.returnType == null) ensureAnalyzed(sam);
+        java.util.Map<String, String> bindings = inheritedBindings(writtenType, iface, classes.get(sam.ownerClass), token);
+
+        StringBuilder erasedDesc = new StringBuilder("(");
+        List<Type> pTypes = new ArrayList<>();
+        List<String> pClasses = new ArrayList<>();
+        List<String> pGenerics = new ArrayList<>();
+        List<String> pDescs = new ArrayList<>();
+        for (int i = 0; i < sam.parameters.size(); i++) {
+            Ast.Parameter formalParam = sam.syntax.parameters.get(i);
+            String rawFormal = formalParam.typeName;
+            Type erasedParamType = sam.parameters.get(i);
+            String erasedRaw = formalParam.resolvedTypeName != null ? formalParam.resolvedTypeName : rawFormal;
+            String erasedParamClass = erasedParamType.base() == Type.OBJECT
+                    ? canonicalClass(erasedRaw.replace("?", ""), token) : null;
+            erasedDesc.append(jvmDescriptorForSemantic(erasedParamType, erasedParamClass, false));
+
+            String subst = substitute(rawFormal, bindings);
+            Type pType = subst == null ? erasedParamType : typeOf(subst, token);
+            String pClass = pType.base() == Type.OBJECT ? canonicalClass(subst, token) : null;
+            pTypes.add(pType);
+            pClasses.add(pClass);
+            pGenerics.add(typeSignature(subst));
+            boolean boxParam = !erasedParamType.numeric() && erasedParamType != Type.CHAR && erasedParamType != Type.BOOL;
+            pDescs.add(jvmDescriptorForSemantic(pType, pClass, boxParam));
+        }
+        erasedDesc.append(')').append(jvmDescriptorForSemantic(sam.returnType, sam.returnClass, false));
+
+        String retSubst = substitute(sam.syntax.declaredReturnType, bindings);
+        Type rType = retSubst == null ? sam.returnType : typeOf(retSubst, token);
+        String rClass = rType.base() == Type.OBJECT ? canonicalClass(retSubst == null ? sam.returnClass : retSubst, token) : null;
+        boolean erasedRetPrim = sam.returnType == Type.VOID || sam.returnType.numeric() || sam.returnType == Type.CHAR || sam.returnType == Type.BOOL;
+        String rDesc = jvmDescriptorForSemantic(rType, rClass, !erasedRetPrim);
+
+        String internal = (iface.syntax.module.isEmpty() ? "" : iface.syntax.module.replace('.', '/') + "/") + iface.syntax.name;
+        return new LambdaTarget(internal, sam.syntax.name, erasedDesc.toString(),
+                pTypes, pClasses, pGenerics, pDescs,
+                rType, rClass, typeSignature(retSubst), rDesc,
+                erasedRetPrim, sam.returnType == Type.VOID, false, false,
+                iface.syntax.name, typeSignature(writtenType));
+    }
+
+    private LambdaTarget resolveLambdaTargetFromJava(
+            JavaInterop.JavaType iface,
+            JavaInterop.GenericSig genericIface,
+            java.util.Map<String, JavaInterop.GenericSig> outerBindings,
+            Token token) {
+        JavaInterop.ResolvedSam sam = interop.resolveSam(iface);
+        if (sam == null) return null;
+        JavaInterop.GenericSig sourceSig = genericIface != null ? genericIface : new JavaInterop.ClassSig(iface.getName(), List.of());
+        java.util.Map<String, JavaInterop.GenericSig> bindings =
+                interop.collectTypeVarBindings(sourceSig, outerBindings);
+
+        List<Type> pTypes = new ArrayList<>();
+        List<String> pClasses = new ArrayList<>();
+        List<String> pGenerics = new ArrayList<>();
+        List<String> pDescs = new ArrayList<>();
+
+        for (int i = 0; i < sam.erasedParams().size(); i++) {
+            JavaInterop.JavaType erased = sam.erasedParams().get(i);
+            JavaInterop.GenericSig gParam = i < sam.genericParams().size() ? sam.genericParams().get(i) : new JavaInterop.BaseSig(erased);
+            if (erased.isPrimitive()) {
+                Type pt = JavaInterop.type(erased);
+                pTypes.add(pt);
+                pClasses.add(null);
+                pGenerics.add(null);
+                pDescs.add(JavaInterop.descriptor(erased));
+            } else {
+                JavaInterop.JavaType resolvedCls = interop.rawClassOf(gParam, bindings);
+                if (resolvedCls == null || !interop.isAssignable(erased, resolvedCls)) resolvedCls = erased;
+                Type unboxed = unboxWrapperType(resolvedCls);
+                if (unboxed != null) {
+                    pTypes.add(unboxed);
+                    pClasses.add(null);
+                    pGenerics.add(null);
+                    pDescs.add(JavaInterop.descriptor(resolvedCls));
+                } else if ("java.lang.String".equals(resolvedCls.getName())) {
+                    pTypes.add(Type.STRING);
+                    pClasses.add(null);
+                    pGenerics.add(null);
+                    pDescs.add("Ljava/lang/String;");
+                } else {
+                    pTypes.add(Type.OBJECT);
+                    pClasses.add(resolvedCls.getName());
+                    pGenerics.add(null);
+                    pDescs.add(JavaInterop.descriptor(resolvedCls));
+                }
+            }
+        }
+
+        JavaInterop.JavaType erasedRet = sam.erasedReturn();
+        JavaInterop.GenericSig gRet = sam.genericReturn();
+        boolean erasedRetPrim = erasedRet.isPrimitive();
+        boolean erasedRetVoid = erasedRet == JavaInterop.JavaType.VOID;
+        boolean unconstrained = false;
+        Type rType;
+        String rClass = null;
+        String rDesc;
+
+        if (erasedRetVoid) {
+            rType = Type.VOID;
+            rDesc = "V";
+        } else if (erasedRetPrim) {
+            rType = JavaInterop.type(erasedRet);
+            rDesc = JavaInterop.descriptor(erasedRet);
+        } else {
+            boolean isUnboundVar = gRet instanceof JavaInterop.TypeVarSig tv
+                    && (!bindings.containsKey(tv.name()) || bindings.get(tv.name()) instanceof JavaInterop.TypeVarSig);
+            if (isUnboundVar) {
+                unconstrained = true;
+                rType = null;
+                rDesc = null;
+            } else {
+                JavaInterop.JavaType resolvedRet = interop.rawClassOf(gRet, bindings);
+                if (resolvedRet == null || !interop.isAssignable(erasedRet, resolvedRet)) resolvedRet = erasedRet;
+                Type unboxed = unboxWrapperType(resolvedRet);
+                if (unboxed != null) {
+                    rType = unboxed;
+                    rDesc = JavaInterop.descriptor(resolvedRet);
+                } else if ("java.lang.String".equals(resolvedRet.getName())) {
+                    rType = Type.STRING;
+                    rDesc = "Ljava/lang/String;";
+                } else {
+                    rType = Type.OBJECT;
+                    rClass = resolvedRet.getName();
+                    rDesc = JavaInterop.descriptor(resolvedRet);
+                }
+            }
+        }
+
+        String targetGeneric = null;
+        if (genericIface instanceof JavaInterop.ClassSig cs && !cs.typeArgs().isEmpty()) {
+            StringBuilder sb = new StringBuilder(iface.getName()).append('<');
+            List<JavaInterop.GenericSig> args = cs.typeArgs();
+            boolean ok = true;
+            for (int i = 0; i < args.size(); i++) {
+                if (i > 0) sb.append(',');
+                JavaInterop.JavaType c = interop.rawClassOf(args.get(i), bindings);
+                if (c == null) { ok = false; break; }
+                sb.append(irkutTypeNameForJavaClass(c));
+            }
+            if (ok) targetGeneric = sb.append('>').toString();
+        }
+
+        return new LambdaTarget(sam.internalName(), sam.methodName(), sam.erasedDescriptor(),
+                pTypes, pClasses, pGenerics, pDescs,
+                rType, rClass, null, rDesc,
+                erasedRetPrim, erasedRetVoid, unconstrained, false,
+                iface.getName(), targetGeneric);
+    }
+
+    private static String irkutTypeNameForJavaClass(JavaInterop.JavaType c) {
+        return switch (c.getName()) {
+            case "java.lang.Byte" -> "байт";
+            case "java.lang.Short" -> "целое16";
+            case "java.lang.Character" -> "символ";
+            case "java.lang.Integer" -> "целое32";
+            case "java.lang.Long" -> "целое64";
+            case "java.lang.Float" -> "дробное32";
+            case "java.lang.Double" -> "дробное64";
+            case "java.lang.Boolean" -> "логическое";
+            case "java.lang.String" -> "строка";
+            default -> c.getName();
+        };
+    }
+
+    private JavaInterop.ArgHint lambdaArgHint(Ast.Lambda lambda) {
+        if (lambda.blockBody != null) {
+            boolean hasVal = lambdaHasValueReturn(lambda.blockBody);
+            return JavaInterop.ArgHint.ofLambda(lambda.parameters.size(), !hasVal, hasVal);
+        }
+        return JavaInterop.ArgHint.ofLambda(lambda.parameters.size(), false, false);
+    }
+
+    private Type analyzeLambda(Ast.Lambda lambda) {
+        return analyzeLambda(lambda, null);
+    }
+
+    private Type analyzeLambda(Ast.Lambda lambda, LambdaTarget target) {
+        if (target != null && target.paramTypes().size() != lambda.parameters.size()) {
+            fail(lambda.token, "ИРК-ФУН-0006",
+                    "Ожидалось параметров лямбды: " + target.paramTypes().size() + ", получено: " + lambda.parameters.size());
+        }
+        if (target == null && lambda.parameters.size() > 2) {
+            fail(lambda.token, "ИРК-РЕАЛ-0001", "Лямбда с более чем двумя параметрами требует целевой функциональный интерфейс");
+        }
+
+        List<Map<String, Symbol>> savedScopes = scopes;
+        List<Symbol> savedSymbols = symbols;
+        int savedSlot = nextSlot;
+        FunctionSymbol savedFunction = currentFunction;
+        List<Type> savedReturns = returnTypes;
+        java.util.List<String> savedReturnClasses = returnClasses, savedReturnGenerics = returnGenerics;
+        boolean savedCleanup = hasCleanup;
+        scopes = new ArrayList<>(savedScopes);
+        scopes.add(new HashMap<>());
+        symbols = new ArrayList<>();
+        nextSlot = 0;
+        try {
+            lambda.generatedName = "$irk$lambda$" + lambdaOrder.size();
+            lambdaOrder.add(lambda);
+            if (currentClass != null) currentClass.lambdas.add(lambda);
+
+            List<String> paramJvmDescs = new ArrayList<>();
+            for (int i = 0; i < lambda.parameters.size(); i++) {
+                Ast.Parameter parameter = lambda.parameters.get(i);
+                if (scopes.getLast().containsKey(parameter.name))
+                    fail(parameter.token, "ИРК-ИМЯ-0002", "Повторный параметр лямбды: " + parameter.name);
+
+                Type pType;
+                String pClass = null;
+                String pGeneric = null;
+                String pJvmDesc;
+
+                if (parameter.typeName != null) {
+                    pType = typeOf(parameter.typeName, parameter.token);
+                    if (pType == Type.VOID || pType == Type.NULL)
+                        fail(parameter.token, "ИРК-ТИП-0601", "Недопустимый тип параметра лямбды: " + parameter.typeName);
+                    pClass = pType.base() == Type.OBJECT ? canonicalClass(parameter.typeName, parameter.token) : null;
+                    pGeneric = typeSignature(parameter.typeName);
+                    if (target != null) {
+                        String expectedDesc = target.paramJvmDescs().get(i);
+                        boolean samParamIsPrim = expectedDesc.length() == 1;
+                        if (samParamIsPrim && (pType.nullable() || !pType.descriptor.equals(expectedDesc))) {
+                            fail(parameter.token, "ИРК-ТИП-0601", "Несовместимый тип параметра лямбды: " + parameter.typeName);
+                        }
+                        pJvmDesc = samParamIsPrim ? expectedDesc : jvmDescriptorForSemantic(pType, pClass, true);
+                    } else {
+                        pJvmDesc = jvmDescriptorForSemantic(pType, pClass, false);
+                    }
+                } else if (target != null) {
+                    pType = target.paramTypes().get(i);
+                    pClass = target.paramClasses().get(i);
+                    pGeneric = target.paramGenerics().get(i);
+                    pJvmDesc = target.paramJvmDescs().get(i);
+                } else {
+                    pType = Type.INT;
+                    pJvmDesc = "I";
+                }
+
+                Symbol symbol = new Symbol(parameter.name, pType, false, nextSlot, pClass);
+                symbol.genericType = pGeneric;
+                nextSlot += pType.slots;
+                scopes.getLast().put(parameter.name, symbol);
+                symbols.add(symbol);
+                parameter.symbol = symbol;
+                paramJvmDescs.add(pJvmDesc);
+            }
+            if (!lambda.parameters.isEmpty()) lambda.parameterSymbol = lambda.parameters.getFirst().symbol;
+
+            Type actualReturn;
+            String actualReturnClass = null;
+            String actualReturnGeneric = null;
+
+            if (lambda.blockBody != null) {
+                Type declaredRet = null;
+                String declaredRetName = null;
+                if (target != null && !target.returnTypeUnconstrained()) {
+                    declaredRet = target.returnType();
+                    declaredRetName = target.returnGeneric() != null ? target.returnGeneric() : target.returnClass();
+                } else if (target == null) {
+                    declaredRet = lambdaHasValueReturn(lambda.blockBody) ? null : Type.VOID;
+                } else {
+                    declaredRet = lambdaHasValueReturn(lambda.blockBody) ? null : Type.VOID;
+                }
+                Ast.Function synthetic = new Ast.Function(lambda.token, lambda.generatedName, List.of(),
+                        declaredRetName, lambda.blockBody, null);
+                FunctionSymbol synthSym = new FunctionSymbol(synthetic, List.of(), declaredRet);
+                if (target != null && !target.returnTypeUnconstrained()) {
+                    synthSym.returnClass = target.returnClass();
+                    synthSym.genericReturn = target.returnGeneric();
+                }
+                currentFunction = synthSym;
+                returnTypes = new ArrayList<>();
+                returnClasses = new ArrayList<>();
+                returnGenerics = new ArrayList<>();
+                hasCleanup = false;
+
+                for (Ast.Stmt statement : lambda.blockBody.statements()) analyze(statement);
+                ControlFlow.Result flow = new ControlFlow().analyze(lambda.blockBody);
+                if (flow.unreachable() != null)
+                    fail(flow.unreachable(), "ИРК-ПОТОК-0001", "Недостижимая инструкция лямбды");
+
+                if (declaredRet != null) {
+                    actualReturn = declaredRet;
+                    actualReturnClass = synthSym.returnClass;
+                    actualReturnGeneric = synthSym.genericReturn;
+                } else {
+                    Type inferred = null;
+                    for (Type rt : returnTypes) {
+                        if (inferred == null) inferred = rt;
+                        else if (rt != inferred) {
+                            if (inferred == Type.NULL && rt.reference()) inferred = rt.asNullable();
+                            else if (rt == Type.NULL && inferred.reference()) inferred = inferred.asNullable();
+                            else if (inferred.numeric() && rt.numeric()) {
+                                if (inferred == Type.DOUBLE || rt == Type.DOUBLE) inferred = Type.DOUBLE;
+                                else if (inferred == Type.FLOAT || rt == Type.FLOAT) inferred = Type.FLOAT;
+                                else if (inferred == Type.LONG || rt == Type.LONG) inferred = Type.LONG;
+                                else inferred = Type.INT;
+                            } else if (inferred.base() == rt.base()) inferred = inferred.asNullable();
+                            else fail(lambda.token, "ИРК-ФУН-0002", "Несовместимые типы возврата в лямбде");
+                        }
+                    }
+                    actualReturn = inferred == null ? Type.VOID : inferred;
+                    for (String rc : returnClasses) if (rc != null) { actualReturnClass = rc; break; }
+                    for (String rg : returnGenerics) if (rg != null) { actualReturnGeneric = rg; break; }
+                }
+
+                if (actualReturn != Type.VOID && flow.canFallThrough())
+                    fail(lambda.token, "ИРК-ФУН-0001", "Не все пути лямбды возвращают значение");
+                if (hasCleanup && actualReturn != Type.VOID) {
+                    Symbol temp = new Symbol("$return", actualReturn, false, nextSlot, actualReturnClass);
+                    nextSlot += actualReturn.slots;
+                    symbols.add(temp);
+                    lambda.returnTemp = temp;
+                }
+            } else {
+                Type exprRet = expr(lambda.body);
+                if (target != null && target.erasedReturnIsVoid()) {
+                    lambda.discardExpressionResult = (exprRet != Type.VOID);
+                    actualReturn = Type.VOID;
+                } else {
+                    if (target != null && !target.returnTypeUnconstrained() && target.returnType() != null) {
+                        exprRet = contextualFloatLiteral(lambda.body, exprRet, target.returnType(), lambda.body.token);
+                        boolean objWildcard = target.returnType() == Type.OBJECT
+                                && "java.lang.Object".equals(target.returnClass())
+                                && exprRet != Type.VOID;
+                        if (!objWildcard && (!assignable(exprRet, target.returnType())
+                                || (target.returnType().base() == Type.OBJECT && !classesCompatible(lambda.body.className, target.returnClass())))) {
+                            fail(lambda.body.token, "ИРК-ФУН-0002", "Тип результата лямбды несовместим с ожидаемым: " + target.returnType());
+                        }
+                        actualReturn = target.returnType();
+                        actualReturnClass = target.returnClass();
+                        actualReturnGeneric = target.returnGeneric();
+                    } else {
+                        actualReturn = exprRet;
+                        actualReturnClass = lambda.body.className;
+                        actualReturnGeneric = lambda.body.genericType;
+                    }
+                }
+            }
+
+            if (target != null) {
+                if (target.erasedReturnIsVoid() && actualReturn != Type.VOID) {
+                    fail(lambda.token, "ИРК-ФУН-0002", "Функциональный интерфейс ожидает ничего");
+                }
+                if (!target.erasedReturnIsVoid() && actualReturn == Type.VOID) {
+                    fail(lambda.token, "ИРК-ФУН-0002", "Функциональный интерфейс требует возвращаемого значения");
+                }
+                lambda.resultType = actualReturn;
+                lambda.resultClass = actualReturnClass;
+                lambda.resultGeneric = actualReturnGeneric;
+                lambda.samInterface = target.samInterface();
+                lambda.samMethod = target.samMethod();
+                lambda.samDescriptor = target.erasedDescriptor();
+                lambda.samParamDescriptors = List.copyOf(paramJvmDescs);
+                if (target.returnJvmDesc() != null) {
+                    lambda.samReturnDescriptor = target.returnJvmDesc();
+                } else {
+                    lambda.samReturnDescriptor = jvmDescriptorForSemantic(actualReturn, actualReturnClass, !target.erasedReturnIsPrimitive());
+                }
+                lambda.instantiatedDescriptor = "(" + String.join("", paramJvmDescs) + ")" + lambda.samReturnDescriptor;
+                lambda.type = target.isIrkutFunctionType() ? Type.FUNCTION : Type.OBJECT;
+                lambda.className = lambda.type == Type.OBJECT ? target.targetClassName() : null;
+                lambda.genericType = target.targetGenericType();
+            } else {
+                int arity = lambda.parameters.size();
+                lambda.resultType = actualReturn;
+                lambda.resultClass = actualReturnClass;
+                lambda.resultGeneric = actualReturnGeneric;
+                if (arity == 0) {
+                    if (actualReturn == Type.VOID) {
+                        lambda.samInterface = "java/lang/Runnable"; lambda.samMethod = "run";
+                        lambda.samDescriptor = "()V"; lambda.samReturnDescriptor = "V";
+                    } else if (actualReturn == Type.INT) {
+                        lambda.samInterface = "java/util/function/IntSupplier"; lambda.samMethod = "getAsInt";
+                        lambda.samDescriptor = "()I"; lambda.samReturnDescriptor = "I";
+                    } else if (actualReturn == Type.LONG) {
+                        lambda.samInterface = "java/util/function/LongSupplier"; lambda.samMethod = "getAsLong";
+                        lambda.samDescriptor = "()J"; lambda.samReturnDescriptor = "J";
+                    } else if (actualReturn == Type.DOUBLE) {
+                        lambda.samInterface = "java/util/function/DoubleSupplier"; lambda.samMethod = "getAsDouble";
+                        lambda.samDescriptor = "()D"; lambda.samReturnDescriptor = "D";
+                    } else if (actualReturn == Type.BOOL) {
+                        lambda.samInterface = "java/util/function/BooleanSupplier"; lambda.samMethod = "getAsBoolean";
+                        lambda.samDescriptor = "()Z"; lambda.samReturnDescriptor = "Z";
+                    } else {
+                        lambda.samInterface = "java/util/function/Supplier"; lambda.samMethod = "get";
+                        lambda.samDescriptor = "()Ljava/lang/Object;";
+                        lambda.samReturnDescriptor = jvmDescriptorForSemantic(actualReturn, actualReturnClass, true);
+                    }
+                    lambda.samParamDescriptors = List.of();
+                    lambda.instantiatedDescriptor = "()" + lambda.samReturnDescriptor;
+                    lambda.type = Type.OBJECT;
+                    lambda.className = lambda.samInterface.replace('/', '.');
+                } else if (arity == 1) {
+                    Type p0 = lambda.parameters.getFirst().symbol.type;
+                    if (p0 == Type.INT && actualReturn == Type.INT) {
+                        lambda.samInterface = "java/util/function/IntUnaryOperator"; lambda.samMethod = "applyAsInt";
+                        lambda.samDescriptor = "(I)I"; lambda.samParamDescriptors = List.of("I");
+                        lambda.samReturnDescriptor = "I"; lambda.instantiatedDescriptor = "(I)I";
+                        lambda.type = Type.FUNCTION; lambda.className = null;
+                    } else if (p0 == Type.INT && actualReturn == Type.VOID) {
+                        lambda.samInterface = "java/util/function/IntConsumer"; lambda.samMethod = "accept";
+                        lambda.samDescriptor = "(I)V"; lambda.samParamDescriptors = List.of("I");
+                        lambda.samReturnDescriptor = "V"; lambda.instantiatedDescriptor = "(I)V";
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.IntConsumer";
+                    } else if (actualReturn == Type.VOID) {
+                        String d0 = jvmDescriptorForSemantic(p0, lambda.parameters.getFirst().symbol.className, true);
+                        lambda.samInterface = "java/util/function/Consumer"; lambda.samMethod = "accept";
+                        lambda.samDescriptor = "(Ljava/lang/Object;)V"; lambda.samParamDescriptors = List.of(d0);
+                        lambda.samReturnDescriptor = "V"; lambda.instantiatedDescriptor = "(" + d0 + ")V";
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.Consumer";
+                    } else if (actualReturn == Type.BOOL) {
+                        String d0 = jvmDescriptorForSemantic(p0, lambda.parameters.getFirst().symbol.className, true);
+                        lambda.samInterface = "java/util/function/Predicate"; lambda.samMethod = "test";
+                        lambda.samDescriptor = "(Ljava/lang/Object;)Z"; lambda.samParamDescriptors = List.of(d0);
+                        lambda.samReturnDescriptor = "Z"; lambda.instantiatedDescriptor = "(" + d0 + ")Z";
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.Predicate";
+                    } else {
+                        String d0 = jvmDescriptorForSemantic(p0, lambda.parameters.getFirst().symbol.className, true);
+                        String dr = jvmDescriptorForSemantic(actualReturn, actualReturnClass, true);
+                        lambda.samInterface = "java/util/function/Function"; lambda.samMethod = "apply";
+                        lambda.samDescriptor = "(Ljava/lang/Object;)Ljava/lang/Object;"; lambda.samParamDescriptors = List.of(d0);
+                        lambda.samReturnDescriptor = dr; lambda.instantiatedDescriptor = "(" + d0 + ")" + dr;
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.Function";
+                    }
+                } else {
+                    Type p0 = lambda.parameters.get(0).symbol.type;
+                    Type p1 = lambda.parameters.get(1).symbol.type;
+                    if (p0 == Type.INT && p1 == Type.INT && actualReturn == Type.INT) {
+                        lambda.samInterface = "java/util/function/IntBinaryOperator"; lambda.samMethod = "applyAsInt";
+                        lambda.samDescriptor = "(II)I"; lambda.samParamDescriptors = List.of("I", "I");
+                        lambda.samReturnDescriptor = "I"; lambda.instantiatedDescriptor = "(II)I";
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.IntBinaryOperator";
+                    } else if (actualReturn == Type.VOID) {
+                        String d0 = jvmDescriptorForSemantic(p0, lambda.parameters.get(0).symbol.className, true);
+                        String d1 = jvmDescriptorForSemantic(p1, lambda.parameters.get(1).symbol.className, true);
+                        lambda.samInterface = "java/util/function/BiConsumer"; lambda.samMethod = "accept";
+                        lambda.samDescriptor = "(Ljava/lang/Object;Ljava/lang/Object;)V";
+                        lambda.samParamDescriptors = List.of(d0, d1);
+                        lambda.samReturnDescriptor = "V"; lambda.instantiatedDescriptor = "(" + d0 + d1 + ")V";
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.BiConsumer";
+                    } else {
+                        String d0 = jvmDescriptorForSemantic(p0, lambda.parameters.get(0).symbol.className, true);
+                        String d1 = jvmDescriptorForSemantic(p1, lambda.parameters.get(1).symbol.className, true);
+                        String dr = jvmDescriptorForSemantic(actualReturn, actualReturnClass, true);
+                        lambda.samInterface = "java/util/function/BiFunction"; lambda.samMethod = "apply";
+                        lambda.samDescriptor = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+                        lambda.samParamDescriptors = List.of(d0, d1);
+                        lambda.samReturnDescriptor = dr; lambda.instantiatedDescriptor = "(" + d0 + d1 + ")" + dr;
+                        lambda.type = Type.OBJECT; lambda.className = "java.util.function.BiFunction";
+                    }
+                }
+            }
+
+            java.util.LinkedHashSet<Symbol> captures = new java.util.LinkedHashSet<>();
+            Symbol receiver = null;
+            if (currentClass != null && (savedFunction == null || !savedFunction.staticMember)) {
+                for (int i = savedScopes.size() - 1; i >= 0; i--) {
+                    if (savedScopes.get(i).containsKey("это")) {
+                        receiver = savedScopes.get(i).get("это");
+                        break;
+                    }
+                }
+            }
+            java.util.Set<Symbol> localSet = new java.util.HashSet<>(symbols);
+            if (lambda.blockBody != null) collectStatementCaptures(lambda.blockBody, localSet, captures, receiver);
+            else collectCaptures(lambda.body, localSet, captures, receiver);
+            if (receiver != null && captures.contains(receiver)) {
+                java.util.LinkedHashSet<Symbol> ordered = new java.util.LinkedHashSet<>();
+                ordered.add(receiver);
+                ordered.addAll(captures);
+                captures = ordered;
+            }
+            for (Symbol captured : captures) {
+                if (captured.mutable) captured.mutableCapture = true;
+            }
+            lambda.captures = List.copyOf(captures);
+            if (lambda.blockBody != null) new DefiniteAssignment(sourceNow()).verify(lambda.blockBody, symbols);
+            else new DefiniteAssignment(sourceNow()).verifyExpression(lambda.body, symbols);
+            lambda.locals = List.copyOf(symbols);
+            lambda.maxLocals = nextSlot;
             return lambda.type;
         } finally {
-            scopes=savedScopes;symbols=savedSymbols;nextSlot=savedSlot;
-            currentFunction=savedFunction;returnTypes=savedReturns;
-            returnClasses=savedReturnClasses;returnGenerics=savedReturnGenerics;hasCleanup=savedCleanup;
+            scopes = savedScopes; symbols = savedSymbols; nextSlot = savedSlot;
+            currentFunction = savedFunction; returnTypes = savedReturns;
+            returnClasses = savedReturnClasses; returnGenerics = savedReturnGenerics; hasCleanup = savedCleanup;
         }
+    }
+
+    private String jvmInternalForTypeName(Type baseType, String rawTypeName, Token token) {
+        String stripped = rawTypeName.endsWith("?") ? rawTypeName.substring(0, rawTypeName.length() - 1) : rawTypeName;
+        return switch (baseType) {
+            case BYTE -> "java/lang/Byte";
+            case SHORT -> "java/lang/Short";
+            case CHAR -> "java/lang/Character";
+            case INT -> "java/lang/Integer";
+            case LONG -> "java/lang/Long";
+            case FLOAT -> "java/lang/Float";
+            case DOUBLE -> "java/lang/Double";
+            case BOOL -> "java/lang/Boolean";
+            case STRING -> "java/lang/String";
+            case FUNCTION -> "java/util/function/IntUnaryOperator";
+            case OBJECT -> {
+                if (stripped.endsWith("[]")) yield arrayClassInternal(stripped, token);
+                GenericTypes.Reference ref = GenericTypes.parse(stripped);
+                ClassSymbol own = ownClass(ref.name(), token);
+                if (own != null) {
+                    yield (own.syntax.module.isEmpty() ? "" : own.syntax.module.replace('.', '/') + "/") + own.syntax.name;
+                }
+                JavaInterop.JavaType ext = javaClass(ref.name(), token);
+                if (ext != null) yield ext.getName().replace('.', '/');
+                String canon = canonicalClass(stripped, token);
+                yield canon == null ? "java/lang/Object" : canon.replace('.', '/');
+            }
+            default -> "java/lang/Object";
+        };
+    }
+
+    private Type analyzeTypeTest(Ast.TypeTest test) {
+        Type src = expr(test.value);
+        if (src == Type.VOID) fail(test.token, "ИРК-ТИП-0601", "Нельзя проверять тип значения ничего");
+        Type target = typeOf(test.targetType, test.token);
+        if (target == Type.VOID || target == Type.NULL || target.nullable())
+            fail(test.token, "ИРК-ТИП-0601", "Оператор является требует конкретный не-nullable тип: " + test.targetType);
+        test.targetSemanticType = target;
+        test.jvmInternal = jvmInternalForTypeName(target, test.targetType, test.token);
+        test.type = Type.BOOL;
+        return Type.BOOL;
+    }
+
+    private Type analyzeTypeCast(Ast.TypeCast cast) {
+        Type src = expr(cast.value);
+        if (src == Type.VOID) fail(cast.token, "ИРК-ТИП-0601", "Нельзя привести значение типа ничего");
+        Type target = typeOf(cast.targetType, cast.token);
+        if (target == Type.VOID || target == Type.NULL)
+            fail(cast.token, "ИРК-ТИП-0601", "Недопустимый целевой тип для как: " + cast.targetType);
+        if (!cast.safe && !src.reference() && !target.reference()) {
+            boolean srcBool = (src == Type.BOOL);
+            boolean dstBool = (target == Type.BOOL);
+            if (srcBool != dstBool) {
+                fail(cast.token, "ИРК-ТИП-0601", "Невозможно привести " + src + " к " + target);
+            }
+        }
+        Type base = target.base();
+        cast.targetSemanticType = cast.safe ? base : target;
+        cast.jvmInternal = jvmInternalForTypeName(base, cast.targetType, cast.token);
+        cast.type = cast.safe ? base.asNullable() : target;
+        cast.className = base == Type.OBJECT ? canonicalClass(cast.targetType, cast.token) : null;
+        cast.genericType = typeSignature(cast.targetType);
+        cast.platformNullable = false;
+        return cast.type;
     }
 
     private irkut.ir.InvocationPlan planInvocation(FunctionSymbol target,List<Ast.Argument> arguments,int[] mapping) {
@@ -1710,6 +3300,639 @@ public final class SemanticAnalyzer {
         return new irkut.ir.InvocationPlan(target,arguments,mapping,temporaries);
     }
 
+    private void analyzeWhenStmt(Ast.WhenStmt when) {
+        Type subjectType = null;
+        if (when.subject != null) {
+            subjectType = expr(when.subject);
+            if (subjectType == Type.VOID) fail(when.token, "ИРК-ТИП-0601", "Выражение выбор не может иметь тип ничего");
+            Symbol temp = new Symbol("$irk$when$" + nextSlot, subjectType, false, nextSlot, when.subject.className);
+            temp.genericType = when.subject.genericType;
+            nextSlot += subjectType.slots;
+            symbols.add(temp);
+            when.subjectTemp = temp;
+        }
+        boolean seenElse = false;
+        for (int ci = 0; ci < when.cases.size(); ci++) {
+            Ast.WhenCase c = when.cases.get(ci);
+            if (c.isElse) {
+                if (seenElse || ci != when.cases.size() - 1)
+                    fail(c.token, "ИРК-СИН-0001", "Ветка иначе в выбор должна быть единственной и последней");
+                seenElse = true;
+            }
+            Symbol smartCast = analyzeWhenPatterns(when.subject, subjectType, c);
+            scopes.add(new HashMap<>());
+            if (smartCast != null) scopes.getLast().put(smartCast.name, smartCast);
+            try {
+                if (c.blockBody != null) {
+                    for (Ast.Stmt st : c.blockBody.statements()) analyze(st);
+                } else if (c.exprBody != null) {
+                    expr(c.exprBody);
+                }
+            } finally {
+                scopes.removeLast();
+            }
+        }
+    }
+
+    private Symbol analyzeWhenPatterns(Ast.Expr subject, Type subjectType, Ast.WhenCase c) {
+        Symbol smartCast = null;
+        for (Ast.WhenPattern p : c.patterns) {
+            if (subject == null) {
+                if (p.typeCheck) fail(p.token, "ИРК-ТИП-0601", "Проверка является допустима только в выбор(значение)");
+                if (expr(p.value) != Type.BOOL)
+                    fail(p.token, "ИРК-ТИП-0601", "Условие ветки выбор без аргумента должно иметь тип логическое");
+                continue;
+            }
+            if (p.typeCheck) {
+                Type target = typeOf(p.targetType, p.token);
+                if (target == Type.VOID || target == Type.NULL || target.nullable())
+                    fail(p.token, "ИРК-ТИП-0601", "является в выбор требует конкретный не-nullable тип: " + p.targetType);
+                p.targetSemanticType = target;
+                p.jvmInternal = jvmInternalForTypeName(target, p.targetType, p.token);
+            } else {
+                Type patType = expr(p.value);
+                if (patType == Type.VOID) fail(p.token, "ИРК-ТИП-0601", "Шаблон выбор не может иметь тип ничего");
+                patType = contextualFloatLiteral(p.value, patType, subjectType, p.token);
+                boolean compat = (subjectType.numeric() && patType.numeric())
+                        || (subjectType == Type.NULL && patType.reference())
+                        || (patType == Type.NULL && subjectType.reference())
+                        || assignable(patType, subjectType)
+                        || assignable(subjectType, patType)
+                        || (subjectType.base() == Type.OBJECT && patType.base() == Type.OBJECT);
+                if (!compat)
+                    fail(p.token, "ИРК-ТИП-0601", "Несовместимый тип шаблона выбор: " + patType + " и " + subjectType);
+            }
+        }
+        if (subject instanceof Ast.Name subjectName && subjectName.symbol != null
+                && !subjectName.symbol.mutable && !subjectName.symbol.mutableCapture
+                && subjectType != null && subjectType.reference()
+                && c.patterns.size() == 1 && c.patterns.getFirst().typeCheck) {
+            Ast.WhenPattern p = c.patterns.getFirst();
+            if (p.targetSemanticType == Type.OBJECT || p.targetSemanticType == Type.STRING) {
+                Symbol src = subjectName.symbol;
+                String narrowedClass = p.targetSemanticType == Type.OBJECT ? canonicalClass(p.targetType, p.token) : null;
+                Symbol narrowed = new Symbol(src.name, p.targetSemanticType, false, src.slot, narrowedClass);
+                narrowed.genericType = typeSignature(p.targetType);
+                narrowed.narrowedCast = true;
+                narrowed.flowSource = src.flowSource != null ? src.flowSource : src;
+                smartCast = narrowed;
+            }
+        }
+        return smartCast;
+    }
+
+    private boolean isWhenExhaustive(Ast.Expr subject, List<Ast.WhenCase> cases) {
+        for (Ast.WhenCase c : cases) if (c.isElse) return true;
+        if (subject == null || subject.type == null || subject.type.nullable()) return false;
+        if (subject.type == Type.BOOL) {
+            boolean seenTrue = false, seenFalse = false;
+            for (Ast.WhenCase c : cases) {
+                for (Ast.WhenPattern p : c.patterns) {
+                    if (!p.typeCheck && p.value instanceof Ast.Literal lit && lit.value instanceof Boolean b) {
+                        if (b) seenTrue = true; else seenFalse = true;
+                    }
+                }
+            }
+            return seenTrue && seenFalse;
+        }
+        if (subject.type == Type.OBJECT && subject.className != null) {
+            ClassSymbol ownEnum = ownClassSilent(subject.className);
+            if (ownEnum != null && ownEnum.syntax.enumType) {
+                java.util.Set<String> covered = new java.util.HashSet<>();
+                for (Ast.WhenCase c : cases) {
+                    for (Ast.WhenPattern p : c.patterns) {
+                        if (!p.typeCheck && p.value instanceof Ast.Member m && m.field != null
+                                && m.field.staticMember && m.field.ownerClass.equals(ownEnum.syntax.name)) {
+                            covered.add(m.field.name);
+                        }
+                    }
+                }
+                for (Ast.EnumEntry entry : ownEnum.syntax.enumEntries) {
+                    if (!covered.contains(entry.name())) return false;
+                }
+                return !ownEnum.syntax.enumEntries.isEmpty();
+            }
+            JavaInterop.JavaType javaEnum = interop.load(subject.className);
+            if (javaEnum != null && javaEnum.isEnum()) {
+                java.util.Set<String> covered = new java.util.HashSet<>();
+                for (Ast.WhenCase c : cases) {
+                    for (Ast.WhenPattern p : c.patterns) {
+                        if (!p.typeCheck && p.value instanceof Ast.Member m && m.javaField != null
+                                && m.javaField.isStatic() && m.javaField.owner().equals(javaEnum.internalName())) {
+                            covered.add(m.name);
+                        }
+                    }
+                }
+                List<String> constants = interop.enumConstants(javaEnum);
+                if (constants.isEmpty()) return false;
+                for (String constant : constants) {
+                    if (!covered.contains(constant)) return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String commonClassName(String a, String b) {
+        if (a == null || b == null) return "java.lang.Object";
+        if (a.equals(b)) return a;
+        if (classesCompatible(b, a)) return a;
+        if (classesCompatible(a, b)) return b;
+        ClassSymbol ca = ownClassSilent(a);
+        ClassSymbol cb = ownClassSilent(b);
+        if (ca != null && cb != null) {
+            java.util.Set<String> ancestors = new java.util.HashSet<>();
+            for (ClassSymbol cur = ca; cur != null; cur = cur.parent) ancestors.add(cur.syntax.name);
+            for (ClassSymbol cur = cb; cur != null; cur = cur.parent) {
+                if (ancestors.contains(cur.syntax.name)) return cur.syntax.name;
+            }
+        }
+        return "java.lang.Object";
+    }
+
+    private Type analyzeWhenExpr(Ast.WhenExpr when) {
+        Type subjectType = null;
+        if (when.subject != null) {
+            subjectType = expr(when.subject);
+            if (subjectType == Type.VOID) fail(when.token, "ИРК-ТИП-0601", "Выражение выбор не может иметь тип ничего");
+            Symbol temp = new Symbol("$irk$when$" + nextSlot, subjectType, false, nextSlot, when.subject.className);
+            temp.genericType = when.subject.genericType;
+            nextSlot += subjectType.slots;
+            symbols.add(temp);
+            when.subjectTemp = temp;
+        }
+        if (when.cases.isEmpty()) fail(when.token, "ИРК-ТИП-0601", "Выражение выбор должно содержать хотя бы одну ветку");
+        boolean seenElse = false;
+        Type resultType = null;
+        String resultClass = null;
+        String resultGeneric = null;
+        boolean genericKnown = false;
+        boolean anyNull = false;
+        boolean anyPlatformNullable = false;
+        for (int ci = 0; ci < when.cases.size(); ci++) {
+            Ast.WhenCase c = when.cases.get(ci);
+            if (c.isElse) {
+                if (seenElse || ci != when.cases.size() - 1)
+                    fail(c.token, "ИРК-СИН-0001", "Ветка иначе в выбор должна быть единственной и последней");
+                seenElse = true;
+            }
+            Symbol smartCast = analyzeWhenPatterns(when.subject, subjectType, c);
+            scopes.add(new HashMap<>());
+            if (smartCast != null) scopes.getLast().put(smartCast.name, smartCast);
+            try {
+                if (c.blockBody != null) {
+                    for (Ast.Stmt st : c.blockBody.statements()) analyze(st);
+                }
+                if (c.exprBody == null) {
+                    if (c.blockBody == null || new ControlFlow().analyze(c.blockBody).canFallThrough()) {
+                        fail(c.token, "ИРК-ТИП-0601", "Ветка выражения выбор должна возвращать значение или завершаться возвратом/исключением");
+                    }
+                    continue;
+                }
+                Type branchType = expr(c.exprBody);
+                if (branchType == Type.VOID)
+                    fail(c.exprBody.token, "ИРК-ТИП-0601", "Ветка выражения выбор не может иметь тип ничего");
+                if (branchType == Type.NULL) {
+                    anyNull = true;
+                    continue;
+                }
+                if (c.exprBody.platformNullable) anyPlatformNullable = true;
+                if (resultType == null) {
+                    resultType = branchType;
+                    resultClass = c.exprBody.className;
+                    resultGeneric = c.exprBody.genericType;
+                    genericKnown = true;
+                } else {
+                    boolean nullable = resultType.nullable() || branchType.nullable();
+                    Type rb = resultType.base();
+                    Type bb = branchType.base();
+                    if (rb == bb) {
+                        resultType = nullable ? rb.asNullable() : rb;
+                        if (rb == Type.OBJECT) {
+                            resultClass = commonClassName(resultClass, c.exprBody.className);
+                        }
+                    } else if (rb.numeric() && bb.numeric()) {
+                        if (assignable(bb, rb)) resultType = nullable ? rb.asNullable() : rb;
+                        else if (assignable(rb, bb)) resultType = nullable ? bb.asNullable() : bb;
+                        else fail(c.exprBody.token, "ИРК-ТИП-0601", "Несовместимые числовые типы веток выбор: " + resultType + " и " + branchType);
+                    } else if (rb.reference() && bb.reference()) {
+                        resultType = nullable ? Type.NOBJECT : Type.OBJECT;
+                        String rc = rb == Type.STRING ? "java.lang.String" : resultClass;
+                        String bc = bb == Type.STRING ? "java.lang.String" : c.exprBody.className;
+                        resultClass = commonClassName(rc, bc);
+                    } else {
+                        fail(c.exprBody.token, "ИРК-ТИП-0601", "Несовместимые типы веток выражения выбор: " + resultType + " и " + branchType);
+                    }
+                    if (!java.util.Objects.equals(resultGeneric, c.exprBody.genericType)) {
+                        resultGeneric = null;
+                    }
+                }
+            } finally {
+                scopes.removeLast();
+            }
+        }
+        if (!isWhenExhaustive(when.subject, when.cases)) {
+            fail(when.token, "ИРК-ПОТОК-0002", "Выражение выбор должно быть исчерпывающим (добавьте ветку иначе или покройте все значения перечисления)");
+        }
+        if (resultType == null) {
+            if (anyNull) {
+                when.type = Type.NULL;
+                return Type.NULL;
+            }
+            fail(when.token, "ИРК-ТИП-0601", "Невозможно вывести тип выражения выбор");
+        }
+        if (anyNull && !resultType.nullable()) resultType = resultType.asNullable();
+        when.type = resultType;
+        when.className = resultType.base() == Type.OBJECT ? resultClass : null;
+        when.genericType = genericKnown ? resultGeneric : null;
+        when.platformNullable = anyPlatformNullable;
+        return resultType;
+    }
+
+    private Type analyzeAnonymousClass(Ast.AnonymousClass anon) {
+        GenericTypes.Reference superRef = GenericTypes.parse(anon.superTypeName);
+        if (superRef.nullable()) fail(anon.token, "ИРК-ТИП-0601", "Анонимный класс не может наследовать nullable-тип");
+        String rawSuper = superRef.name();
+        ClassSymbol ownSuper = ownClass(rawSuper, anon.token);
+        JavaInterop.JavaType javaSuper = ownSuper == null ? javaClass(rawSuper, anon.token) : null;
+        if (ownSuper == null && javaSuper == null)
+            fail(anon.token, "ИРК-ТИП-0601", "Неизвестный базовый тип анонимного класса: " + anon.superTypeName);
+
+        String anonName = (currentClass != null ? currentClass.syntax.name + "$Anon$" : "IrkutAnon$") + (++anonClassSeq);
+        boolean isInterface = (ownSuper != null && ownSuper.syntax.interfaceType) || (javaSuper != null && javaSuper.isInterface());
+        String parentStr = isInterface ? null : anon.superTypeName;
+        List<String> ifacesStr = isInterface ? List.of(anon.superTypeName) : List.of();
+        Ast.Klass synth = new Ast.Klass(anon.token, anonName, anon.klass.fields, anon.klass.methods, List.of(),
+                parentStr, ifacesStr, false, false, true);
+        synth.anonymousType = true;
+        synth.publicAccess = true;
+        synth.module = moduleNow();
+        synth.imports = importsNow();
+        synth.sourceFile = sourceNow();
+        ClassSymbol anonCls = new ClassSymbol(synth);
+
+        String exprClassName;
+        String exprGenericType;
+        if (ownSuper != null) {
+            if (ownSuper.syntax.interfaceType) {
+                if (!anon.superArguments.isEmpty())
+                    fail(anon.token, "ИРК-ООП-0004", "Анонимная реализация интерфейса не принимает аргументы конструктора");
+                anonCls.interfaces.add(ownSuper);
+            } else {
+                if (ownSuper.syntax.finalType || ownSuper.syntax.enumType)
+                    fail(anon.token, "ИРК-ООП-0001", "Нельзя наследовать окончательный класс или перечисление: " + ownSuper.syntax.name);
+                anonCls.parent = ownSuper;
+                java.util.Map<String, String> bindings = classBindings(anon.superTypeName, ownSuper, anon.token);
+                ConstructorResolution res = resolveConstructorOverload(ownSuper, anon.superArguments, bindings, anon.token, null, true, false);
+                anon.resolvedSuperCtor = res.target();
+                anon.superInvocation = res.invocation();
+                anonCls.anonymousSuperCtor = res.target();
+                anonCls.anonymousSuperHasOmissions = res.invocation() != null && res.invocation().hasOmissions();
+            }
+            exprClassName = ownSuper.syntax.name;
+            exprGenericType = typeSignature(anon.superTypeName);
+        } else {
+            if (javaSuper.isInterface()) {
+                if (!anon.superArguments.isEmpty())
+                    fail(anon.token, "ИРК-ООП-0004", "Анонимная реализация Java-интерфейса не принимает аргументы конструктора");
+                anonCls.externalInterfaces.add(javaSuper);
+            } else {
+                if ((javaSuper.getModifiers() & 0x0010) != 0 || javaSuper.isEnum())
+                    fail(anon.token, "ИРК-ООП-0001", "Нельзя наследовать final Java-класс или enum: " + javaSuper.getName());
+                anonCls.externalParent = javaSuper;
+                List<Type> types = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                List<JavaInterop.ArgHint> hints = new ArrayList<>();
+                for (Ast.Argument arg : anon.superArguments) {
+                    if (arg.name() != null) fail(arg.token(), "ИРК-JVM-0002", "Именованные аргументы Java-конструктора не поддерживаются");
+                    if (isFunctionalExpr(arg.value())) {
+                        types.add(null); names.add(null); hints.add(functionalArgHint(arg.value()));
+                    } else {
+                        types.add(expr(arg.value())); names.add(arg.value().className); hints.add(argHint(arg.value()));
+                    }
+                }
+                JavaInterop.ResolvedConstructor resolved = resolveJava(anon.token,
+                        () -> interop.subclassConstructor(javaSuper, types, names, hints));
+                if (resolved == null || !resolved.supportedArguments())
+                    fail(anon.token, "ИРК-ООП-0004", "Нет доступного Java-конструктора для анонимного подкласса: " + javaSuper.getName());
+                anon.javaSuperConstructor = resolved;
+                anonCls.anonymousJavaSuperCtor = resolved;
+                anonCls.externalSuperConstructor = resolved;
+                for (int i = 0; i < anon.superArguments.size(); i++) {
+                    Ast.Expr val = anon.superArguments.get(i).value();
+                    if (isFunctionalExpr(val)) {
+                        analyzeFunctional(val, resolveLambdaTargetFromJava(resolved.argumentType(i), resolved.genericArgumentType(i), null, val.token));
+                    } else {
+                        applyJavaLiteralNarrowing(val, resolved.argumentType(i), val.token);
+                    }
+                }
+            }
+            exprClassName = javaSuper.getName();
+            exprGenericType = GenericTypes.collectionSignature(anon.superTypeName);
+        }
+
+        classes.put(anonName, anonCls);
+        List<Map<String, Symbol>> savedScopes = scopes;
+        List<Symbol> savedSymbols = symbols;
+        int savedSlot = nextSlot;
+        FunctionSymbol savedFunction = currentFunction;
+        ClassSymbol savedClass = currentClass;
+        List<Type> savedReturns = returnTypes;
+        java.util.List<String> savedReturnClasses = returnClasses;
+        java.util.List<String> savedReturnGenerics = returnGenerics;
+        boolean savedCleanup = hasCleanup;
+
+        List<Map<String, Symbol>> outerScopesWithoutThis = new ArrayList<>();
+        for (Map<String, Symbol> sc : savedScopes) {
+            Map<String, Symbol> copy = new HashMap<>(sc);
+            copy.remove("это");
+            outerScopesWithoutThis.add(copy);
+        }
+
+        java.util.LinkedHashSet<Symbol> captured = new java.util.LinkedHashSet<>();
+        try {
+            currentClass = anonCls;
+            for (Ast.Field field : synth.fields) {
+                if (field.staticMember) fail(field.token, "ИРК-ООП-0001", "Общие поля не допускаются в анонимном классе");
+                if (field.init == null && !field.computed())
+                    fail(field.token, "ИРК-ИНИЦ-0801", "Поле анонимного класса требует инициализатор: " + field.name);
+                Type type = field.declaredType == null ? literalOrNewType(field.init) : typeOf(field.declaredType, field.token);
+                String className = type.base() == Type.OBJECT ? canonicalClass(field.declaredType == null && field.init instanceof Ast.NewObject obj ? obj.name : field.declaredType, field.token) : null;
+                if (type == Type.VOID || type == Type.NULL) fail(field.token, "ИРК-ТИП-0601", "Тип поля требует конкретное объявление");
+                FieldSymbol sym = new FieldSymbol(anonName, field, type, className);
+                sym.genericType = typeSignature(field.declaredType);
+                if (anonCls.fields.putIfAbsent(field.name, sym) != null)
+                    fail(field.token, "ИРК-ИМЯ-0002", "Повторное поле: " + field.name);
+                field.symbol = sym;
+            }
+            if (anonCls.parent != null) {
+                for (FieldSymbol own : anonCls.fields.values()) {
+                    if (resolveField(anonCls.parent, own.name) != null)
+                        fail(own.syntax.token, "ИРК-ООП-0002", "Повторное имя унаследованного поля: " + own.name);
+                }
+            }
+            for (Ast.Function method : synth.methods) {
+                if (method.staticMember) fail(method.token, "ИРК-ООП-0001", "Общие методы не допускаются в анонимном классе");
+                method.ownerClass = anonName;
+                register(method, anonCls.methods);
+            }
+            checkAccessorCollisions(anonCls);
+            for (FieldSymbol field : anonCls.fields.values()) {
+                if (field.syntax.computed()) {
+                    if (field.syntax.getter != null) {
+                        Ast.Function fn = field.syntax.getter; fn.ownerClass = anonName;
+                        field.getter = register(fn, new java.util.LinkedHashMap<>());
+                        if (field.getter.returnType != field.type) fail(fn.token, "ИРК-ТИП-0601", "Тип получить не совпадает с типом свойства");
+                    }
+                    if (field.syntax.setter != null) {
+                        Ast.Function fn = field.syntax.setter; fn.ownerClass = anonName;
+                        field.setter = register(fn, new java.util.LinkedHashMap<>());
+                        if (field.setter.parameters.size() != 1 || field.setter.parameters.get(0) != field.type || field.setter.returnType != Type.VOID)
+                            fail(fn.token, "ИРК-ТИП-0601", "Тип установить не совпадает с типом свойства");
+                    }
+                }
+            }
+
+            // Analyze field initializers with outer local scopes visible
+            for (Ast.Field field : synth.fields) {
+                if (field.init == null) continue;
+                scopes = new ArrayList<>(outerScopesWithoutThis);
+                Map<String, Symbol> initScope = new HashMap<>();
+                Symbol thiz = new Symbol("это", Type.OBJECT, false, 0, anonName);
+                initScope.put("это", thiz);
+                scopes.add(initScope);
+                symbols = new ArrayList<>();
+                symbols.add(thiz);
+                nextSlot = 1;
+                currentFunction = null;
+                if (field.init instanceof Ast.ListLiteral list) list.expectedType = field.declaredType;
+                Type from = analyzeWithTarget(field.init, field.declaredType, field.token);
+                from = contextualFloatLiteral(field.init, from, field.symbol.type, field.token);
+                if (field.init.platformNullable && !field.symbol.type.nullable())
+                    fail(field.token, "ИРК-NULL-0003", "Java platform-значение требует nullable-поле");
+                if (!assignable(from, field.symbol.type) || !classesCompatible(field.init.className, field.symbol.className)
+                        || !genericAssignable(field.init, field.symbol.genericType, field.token))
+                    fail(field.token, "ИРК-ТИП-0601", "Несовместимая инициализация поля: " + field.name);
+                java.util.Set<Symbol> localSet = new java.util.HashSet<>(symbols);
+                collectCaptures(field.init, localSet, captured, null);
+                for (int i = 1; i < symbols.size(); i++) anonCls.instanceInitializerTemps.add(symbols.get(i));
+            }
+
+            // Analyze methods and computed property accessors with outer local scopes visible
+            List<FunctionSymbol> anonFunctions = new ArrayList<>();
+            for (List<FunctionSymbol> ms : anonCls.methods.values()) anonFunctions.addAll(ms);
+            for (FieldSymbol f : anonCls.fields.values()) {
+                if (f.getter != null) anonFunctions.add(f.getter);
+                if (f.setter != null) anonFunctions.add(f.setter);
+            }
+            for (FunctionSymbol fn : anonFunctions) {
+                if (fn.analyzed || fn.syntax.abstractMethod) continue;
+                fn.analyzing = true;
+                scopes = new ArrayList<>(outerScopesWithoutThis);
+                scopes.add(new HashMap<>());
+                symbols = new ArrayList<>();
+                nextSlot = 0;
+                currentFunction = fn;
+                returnTypes = new ArrayList<>();
+                returnClasses = new ArrayList<>();
+                returnGenerics = new ArrayList<>();
+                hasCleanup = false;
+                Symbol thiz = new Symbol("это", Type.OBJECT, false, 0, anonName);
+                scopes.getLast().put("это", thiz);
+                symbols.add(thiz);
+                nextSlot = 1;
+                for (int i = 0; i < fn.syntax.parameters.size(); i++) {
+                    Ast.Parameter param = fn.syntax.parameters.get(i);
+                    if (scopes.getLast().containsKey(param.name)) fail(param.token, "ИРК-ИМЯ-0002", "Повторный параметр: " + param.name);
+                    Type pType = fn.parameters.get(i);
+                    Symbol pSym = new Symbol(param.name, pType, false, nextSlot, pType.base() == Type.OBJECT ? canonicalClass(param.typeName, param.token) : null);
+                    pSym.genericType = typeSignature(param.typeName);
+                    nextSlot += pType.slots;
+                    scopes.getLast().put(param.name, pSym);
+                    symbols.add(pSym);
+                    param.symbol = pSym;
+                }
+                if (fn.syntax.expressionBody != null) {
+                    Type et = analyzeWithTarget(fn.syntax.expressionBody, fn.syntax.declaredReturnType, fn.syntax.token);
+                    if (et == Type.VOID) fail(fn.syntax.token, "ИРК-ФУН-0002", "Тело функции => должно возвращать значение");
+                    if (fn.returnType == null) {
+                        fn.returnType = et;
+                        if (et == Type.OBJECT) fn.returnClass = fn.syntax.expressionBody.className;
+                        fn.genericReturn = fn.syntax.expressionBody.genericType;
+                    } else {
+                        et = contextualFloatLiteral(fn.syntax.expressionBody, et, fn.returnType, fn.syntax.token);
+                        if (!assignable(et, fn.returnType) || !classesCompatible(fn.syntax.expressionBody.className, fn.returnClass))
+                            fail(fn.syntax.token, "ИРК-ФУН-0002", "Тип результата функции не совпадает с объявленным");
+                    }
+                    new DefiniteAssignment(sourceNow()).verifyExpression(fn.syntax.expressionBody, symbols);
+                    collectCaptures(fn.syntax.expressionBody, new java.util.HashSet<>(symbols), captured, null);
+                } else {
+                    for (Ast.Stmt s : fn.syntax.body.statements()) analyze(s);
+                    ControlFlow.Result flow = new ControlFlow().analyze(fn.syntax.body);
+                    if (flow.unreachable() != null) fail(flow.unreachable(), "ИРК-ПОТОК-0001", "Недостижимая инструкция после безусловного выхода");
+                    new DefiniteAssignment(sourceNow()).verify(fn.syntax.body, symbols);
+                    if (fn.returnType == null) {
+                        if (returnTypes.isEmpty()) fn.returnType = Type.VOID;
+                        else {
+                            Type inferred = returnTypes.getFirst();
+                            for (Type t : returnTypes) if (t != inferred) fail(fn.syntax.token, "ИРК-ФУН-0002", "Разные типы возвращаемых значений");
+                            fn.returnType = inferred;
+                            if (inferred == Type.OBJECT) fn.returnClass = returnClasses.getFirst();
+                        }
+                    } else if (fn.returnType != Type.VOID && flow.canFallThrough()) {
+                        fail(fn.syntax.token, "ИРК-ФУН-0002", "Не все пути функции возвращают значение");
+                    }
+                    collectStatementCaptures(fn.syntax.body, new java.util.HashSet<>(symbols), captured, null);
+                }
+                if (hasCleanup && fn.returnType != null && fn.returnType != Type.VOID) {
+                    Symbol retTemp = new Symbol("$irk$return$" + nextSlot, fn.returnType, false, nextSlot, fn.returnClass);
+                    nextSlot += fn.returnType.slots;
+                    symbols.add(retTemp);
+                    fn.returnTemp = retTemp;
+                }
+                fn.locals = List.copyOf(symbols);
+                fn.maxLocals = nextSlot;
+                fn.analyzing = false;
+                fn.analyzed = true;
+            }
+            validateSingleClassContracts(anonCls);
+        } finally {
+            scopes = savedScopes;
+            symbols = savedSymbols;
+            nextSlot = savedSlot;
+            currentFunction = savedFunction;
+            currentClass = savedClass;
+            returnTypes = savedReturns;
+            returnClasses = savedReturnClasses;
+            returnGenerics = savedReturnGenerics;
+            hasCleanup = savedCleanup;
+        }
+
+        for (Symbol cap : captured) {
+            if (cap.mutable) cap.mutableCapture = true;
+        }
+        anon.captures = List.copyOf(captured);
+        anonCls.anonymousCaptures = anon.captures;
+        anon.resolvedClass = anonCls;
+        anon.type = Type.OBJECT;
+        anon.className = exprClassName;
+        anon.genericType = exprGenericType;
+        anon.platformNullable = false;
+        return Type.OBJECT;
+    }
+
+    private Type analyzeMethodRef(Ast.MethodRef mref, LambdaTarget target) {
+        if (target == null) {
+            fail(mref.token, "ИРК-ФУН-0008", "Ссылка на метод требует известный функциональный тип");
+        }
+        int arity = target.paramTypes().size();
+        List<Ast.Parameter> params = new ArrayList<>();
+        for (int i = 0; i < arity; i++) {
+            params.add(new Ast.Parameter(mref.token, "$mr$p" + i, null, null));
+        }
+        List<Ast.Argument> allArgs = new ArrayList<>();
+        for (int i = 0; i < arity; i++) {
+            allArgs.add(new Ast.Argument(mref.token, null, new Ast.Name(mref.token, "$mr$p" + i)));
+        }
+
+        Ast.Expr callBody;
+        Symbol boundTemp = null;
+        if (mref.receiver == null) {
+            callBody = new Ast.Call(mref.token, mref.memberName, allArgs);
+        } else if (mref.constructorRef) {
+            String typeName;
+            if (mref.receiver instanceof Ast.Name n && n.name.endsWith("[]")) {
+                typeName = n.name;
+            } else {
+                typeName = classReceiverText(mref.receiver);
+            }
+            if (typeName == null) fail(mref.token, "ИРК-ФУН-0008", "Ссылка на конструктор требует имя типа");
+            callBody = new Ast.NewObject(mref.token, typeName, allArgs);
+        } else {
+            ClassSymbol ownType = classReceiver(mref.receiver);
+            JavaInterop.JavaType javaType = ownType == null ? javaClassReceiver(mref.receiver) : null;
+            if (ownType == null && javaType == null && mref.receiver instanceof Ast.Name n
+                    && n.name.equals("строка") && lookupIfPresent("строка") == null
+                    && (currentClass == null || resolveField(currentClass, "строка") == null)) {
+                javaType = interop.load("java.lang.String");
+            }
+            if (ownType != null || javaType != null) {
+                boolean useUnboundInstance = false;
+                if (ownType != null) {
+                    List<FunctionSymbol> candidates = resolveMethods(ownType, mref.memberName);
+                    boolean hasStatic = candidates.stream().anyMatch(m -> m.staticMember && m.parameters.size() == arity);
+                    boolean hasInstance = arity >= 1 && candidates.stream().anyMatch(m -> !m.staticMember && m.parameters.size() == arity - 1);
+                    if (!hasStatic && hasInstance) useUnboundInstance = true;
+                    else if (!hasStatic && !hasInstance) {
+                        boolean anyStatic = candidates.stream().anyMatch(m -> m.staticMember);
+                        boolean anyInstance = arity >= 1 && candidates.stream().anyMatch(m -> !m.staticMember);
+                        if (!anyStatic && anyInstance) useUnboundInstance = true;
+                    }
+                } else {
+                    JavaInterop.ResolvedMethod staticMatch = null;
+                    try {
+                        staticMatch = interop.method(javaType, mref.memberName, true, target.paramTypes(), target.paramClasses(), null);
+                    } catch (IllegalArgumentException ignored) {}
+                    JavaInterop.ResolvedMethod instanceMatch = null;
+                    if (arity >= 1) {
+                        JavaInterop.JavaType firstParamJava = target.paramTypes().getFirst() == Type.STRING ? interop.load("java.lang.String")
+                                : (target.paramClasses().getFirst() != null ? interop.load(target.paramClasses().getFirst()) : null);
+                        if (firstParamJava != null && interop.isAssignable(javaType, firstParamJava)) {
+                            try {
+                                instanceMatch = interop.method(javaType, mref.memberName, false,
+                                        target.paramTypes().subList(1, arity), target.paramClasses().subList(1, arity), null);
+                            } catch (IllegalArgumentException ignored) {}
+                        }
+                    }
+                    if (staticMatch == null && instanceMatch != null) useUnboundInstance = true;
+                }
+                if (useUnboundInstance) {
+                    List<Ast.Argument> tailArgs = allArgs.subList(1, arity);
+                    callBody = new Ast.MethodCall(mref.token, new Ast.Name(mref.token, "$mr$p0"), mref.memberName, tailArgs);
+                } else {
+                    Ast.Expr typeRecv = (mref.receiver instanceof Ast.Name n && n.name.equals("строка"))
+                            ? new Ast.Name(mref.token, "java.lang.String") : mref.receiver;
+                    callBody = new Ast.MethodCall(mref.token, typeRecv, mref.memberName, allArgs);
+                }
+            } else {
+                Type recvType = expr(mref.receiver);
+                if (recvType == Type.VOID || recvType.nullable())
+                    fail(mref.token, "ИРК-NULL-0001", "Получатель ссылки на метод не может быть пустым или ничего");
+                boundTemp = new Symbol("$irk$mref$" + nextSlot, recvType, false, nextSlot, mref.receiver.className);
+                boundTemp.genericType = mref.receiver.genericType;
+                nextSlot += recvType.slots;
+                symbols.add(boundTemp);
+                mref.boundReceiverExpr = mref.receiver;
+                mref.boundReceiverTemp = boundTemp;
+                callBody = new Ast.MethodCall(mref.token, new Ast.Name(mref.token, boundTemp.name), mref.memberName, allArgs);
+            }
+        }
+
+        Ast.Lambda desugared;
+        if (target.erasedReturnIsVoid()) {
+            desugared = new Ast.Lambda(mref.token, params, null, new Ast.Block(List.of(new Ast.ExpressionStmt(mref.token, callBody))));
+        } else {
+            desugared = new Ast.Lambda(mref.token, params, callBody, null);
+        }
+
+        if (boundTemp != null) {
+            scopes.add(new HashMap<>());
+            scopes.getLast().put(boundTemp.name, boundTemp);
+        }
+        try {
+            analyzeLambda(desugared, target);
+        } finally {
+            if (boundTemp != null) scopes.removeLast();
+        }
+        mref.desugared = desugared;
+        mref.type = desugared.type;
+        mref.className = desugared.className;
+        mref.genericType = desugared.genericType;
+        mref.platformNullable = false;
+        return mref.type;
+    }
+
     private Type expr(Ast.Expr expr) {
         if(expr instanceof Ast.Interpolated formatted) {
             for(Ast.Expr part:formatted.parts) {
@@ -1720,13 +3943,31 @@ public final class SemanticAnalyzer {
             expr.type=Type.STRING;
             return Type.STRING;
         }
+        if (expr instanceof Ast.WhenExpr when) return analyzeWhenExpr(when);
+        if (expr instanceof Ast.AnonymousClass anon) return analyzeAnonymousClass(anon);
+        if (expr instanceof Ast.MethodRef mref) return analyzeMethodRef(mref, null);
+        if (expr instanceof Ast.TypeTest test) return analyzeTypeTest(test);
+        if (expr instanceof Ast.TypeCast cast) return analyzeTypeCast(cast);
+        if (expr instanceof Ast.ClassLiteral cls) return resolveClassLiteral(cls.typeName, cls.token, cls);
         if (expr instanceof Ast.ListLiteral list) return analyzeList(list);
         if (expr instanceof Ast.Lambda lambda) return analyzeLambda(lambda);
         if (expr instanceof Ast.NewObject obj) {
             if(obj.name.endsWith("[]")) {
                 typeOf(obj.name,obj.token);
+                String elemTypeName = obj.name.substring(0, obj.name.length() - 2);
+                ClassSymbol ownElem = ownClass(elemTypeName, obj.token);
                 String array=canonicalClass(obj.name,obj.token);
-                Class<?> arrayClass=interop.load(array);
+                if (ownElem != null) {
+                    if (obj.arguments.size() != 1 || obj.arguments.getFirst().name() != null
+                            || expr(obj.arguments.getFirst().value()) != Type.INT)
+                        fail(obj.token, "ИРК-ТИП-0601", "Размер массива должен быть одним целым значением");
+                    obj.irkutArrayElementClass = ownElem.syntax.name;
+                    obj.resolvedClass = array;
+                    obj.type = Type.OBJECT;
+                    obj.className = array;
+                    return Type.OBJECT;
+                }
+                JavaInterop.JavaType arrayClass=interop.load(array);
                 if(arrayClass==null || !arrayClass.isArray() || !JavaInterop.supported(arrayClass))
                     fail(obj.token,"ИРК-JVM-0002","Неподдерживаемый Java-массив: "+obj.name);
                 if(obj.arguments.size()!=1 || obj.arguments.getFirst().name()!=null ||
@@ -1744,85 +3985,81 @@ public final class SemanticAnalyzer {
             if(constructed.shortName().equals("Массив") && constructed.args().size()==1) {
                 String element=constructed.args().getFirst().canonical();
                 if(!constructed.args().getFirst().nullable() &&
-                   !java.util.Set.of("целое32","целое64","дробное64","логическое").contains(element))
+                   !java.util.Set.of("байт","целое16","символ","целое32","целое64","дробное32","дробное64","логическое").contains(element))
                     fail(obj.token,"ИРК-NULL-0001","Массив с не-nullable ссылками создавайте полным литералом [..]; для пустых ячеек используйте T?");
             }
             ClassSymbol cls = ownClass(rawName,obj.token);
             if (cls == null) {
-                Class<?> target = javaClass(rawName,obj.token);
+                JavaInterop.JavaType target = javaClass(rawName,obj.token);
                 if (target == null) fail(obj.token,"ИРК-ТИП-0601","Неизвестный класс: "+obj.name);
                 List<Type> types = new ArrayList<>(); List<String> names = new ArrayList<>();
+                List<JavaInterop.ArgHint> hints = new ArrayList<>();
                 for (Ast.Argument argument : obj.arguments) {
-                    if (argument.name()!=null) fail(argument.token(),"ИРК-JVM-0002","Именованные аргументы Java-конструкторов не поддерживаются");
-                    types.add(expr(argument.value()));names.add(argument.value().className);
+                    
+                    if (isFunctionalExpr(argument.value())) {
+                        types.add(null); names.add(null); hints.add(functionalArgHint(argument.value()));
+                    } else {
+                        types.add(expr(argument.value())); names.add(argument.value().className);
+                        hints.add(argHint(argument.value()));
+                    }
                 }
-                obj.javaConstructor = resolveJava(obj.token,()->interop.constructor(target,types,names));
-                if(obj.javaConstructor!=null)for(int i=0;i<obj.arguments.size();i++) {
-                    Ast.Expr actual=obj.arguments.get(i).value();
-                    if(interop.constructorParameterNullness(obj.javaConstructor,i)==JavaInterop.Nullness.NONNULL &&
-                        (actual.type==Type.NULL || actual.type.nullable() || actual.platformNullable))
-                        fail(actual.token,"ИРК-NULL-0003","Аргумент Java-конструктора с @NonNull/@NullMarked может быть пустым");
+                boolean named=obj.arguments.stream().anyMatch(a->a.name()!=null);
+                obj.javaConstructor = named ? null : resolveJava(obj.token,()->interop.constructor(target,types,names,hints));
+                if (obj.javaConstructor==null) {
+                    var binary=resolveJava(obj.token,()->interop.binaryConstructor(target,obj.arguments.stream().map(Ast.Argument::name).toList(),types,names,hints));
+                    if(binary!=null){obj.javaConstructor=binary.constructor();obj.binaryConstructorPlan=binary.plan();}
                 }
                 if (obj.javaConstructor == null || !obj.javaConstructor.supportedArguments())
                     fail(obj.token,"ИРК-JVM-0002","Нет поддерживаемого публичного конструктора Java: "+obj.name);
+                var ctorMeta = interop.readIrkutConstructorMetadata(obj.javaConstructor.owner(), obj.javaConstructor.descriptor());
+                if (ctorMeta.isPresent() && ctorMeta.get().moduleInternal() && !ctorMeta.get().module().equals(moduleNow()))
+                    fail(obj.token,"ИРК-ДОСТ-0002","Внутренний конструктор другого модуля недоступен: "+obj.name);
+                java.util.Map<String, JavaInterop.GenericSig> ctorBindings =
+                        javaReceiverBindings(target, GenericTypes.collectionSignature(obj.name), obj.token);
+                for(int i=0;i<obj.arguments.size();i++) {
+                    Ast.Expr actual=obj.arguments.get(i).value();
+                    int parameter=obj.binaryConstructorPlan==null?i:obj.binaryConstructorPlan.parameterForArgument(i);
+                    if (isFunctionalExpr(actual)) {
+                        JavaInterop.JavaType paramCls = obj.javaConstructor.argumentType(parameter);
+                        JavaInterop.GenericSig gParam = obj.javaConstructor.genericArgumentType(parameter);
+                        analyzeFunctional(actual, resolveLambdaTargetFromJava(paramCls, gParam, ctorBindings, actual.token));
+                    }
+                    applyJavaLiteralNarrowing(actual,obj.javaConstructor.argumentType(parameter),actual.token);
+                    if(interop.constructorParameterNullness(obj.javaConstructor,parameter)==JavaInterop.Nullness.NONNULL &&
+                        (actual.type==Type.NULL || actual.type.nullable() || actual.platformNullable))
+                        fail(actual.token,"ИРК-NULL-0003","Аргумент Java-конструктора с @NonNull/@NullMarked может быть пустым");
+                }
                 obj.resolvedClass=target.getName();
                 expr.type=Type.OBJECT;expr.className=target.getName();expr.genericType=GenericTypes.collectionSignature(obj.name);return expr.type;
             }
             java.util.Map<String,String> classTypes=classBindings(obj.name,cls,obj.token);
-            if(cls.syntax.interfaceType||cls.syntax.abstractType)fail(obj.token,"ИРК-ООП-0003","Нельзя создать интерфейс или абстрактный класс: "+obj.name);
-            if (cls.constructor == null) {
-                if (!obj.arguments.isEmpty()) fail(obj.token, "ИРК-ФУН-0006", "Конструктор без параметров: " + obj.name);
-            } else {
-                FunctionSymbol constructor=cls.constructor;
-                java.util.Set<String> suppliedNames=new java.util.HashSet<>();
-                for(Ast.Argument arg:obj.arguments)if(arg.name()!=null && !suppliedNames.add(arg.name()))
-                    fail(arg.token(),"ИРК-ФУН-0007","Повторный именованный аргумент конструктора: "+arg.name());
-                int count=constructor.parameters.size();
-                if(obj.arguments.size()>count)
-                    fail(obj.token,"ИРК-ФУН-0006","Слишком много аргументов конструктора: "+obj.name);
-                int position=0;
-                int[] mapping=new int[obj.arguments.size()];
-                boolean[] used=new boolean[count];
-                for(int i=0;i<obj.arguments.size();i++) {
-                    Ast.Argument arg=obj.arguments.get(i);
-                    int at;
-                    if(arg.name()==null)at=position++;
-                    else {
-                        at=-1;
-                        for(int j=0;j<count;j++)if(constructor.syntax.parameters.get(j).name.equals(arg.name())){at=j;break;}
-                    }
-                    if(at<0||at>=count||used[at])
-                        fail(arg.token(),"ИРК-ФУН-0007","Неизвестный или повторный параметр конструктора: "+arg.name());
-                    used[at]=true;mapping[i]=at;
-                    Type actual=expr(arg.value());
-                    String parameterName=substitute(constructor.syntax.parameters.get(at).typeName,classTypes);
-                    Type expected=typeOf(parameterName,arg.token());
-                    if(arg.value().platformNullable && !expected.nullable())
-                        fail(arg.token(),"ИРК-NULL-0003","Java platform-аргумент требует nullable-параметр");
-                    if(!assignable(actual,expected) || (expected.base()==Type.OBJECT &&
-                        !classesCompatible(arg.value().className,canonicalClass(parameterName,arg.token()))) ||
-                        !genericAssignable(arg.value(),typeSignature(parameterName),arg.token()))
-                        fail(arg.token(),"ИРК-ТИП-0601","Несовместимый тип параметра конструктора");
-                }
-                for(int i=0;i<count;i++)if(!used[i] && constructor.syntax.parameters.get(i).defaultValue==null)
-                    fail(obj.token,"ИРК-ФУН-0006","Отсутствует обязательный параметр конструктора: "+constructor.syntax.parameters.get(i).name);
-                obj.target=constructor;
-                obj.invocation=planInvocation(constructor,obj.arguments,mapping);
-            }
+            if(cls.syntax.interfaceType||cls.syntax.abstractType||cls.syntax.enumType)
+                fail(obj.token,"ИРК-ООП-0003","Нельзя создать интерфейс, абстрактный класс или перечисление: "+obj.name);
+            ConstructorResolution res = resolveConstructorOverload(cls, obj.arguments, classTypes, obj.token, null, false, false);
+            obj.target = res.target();
+            obj.invocation = res.invocation();
             expr.type=Type.OBJECT; expr.className=cls.syntax.name;expr.genericType=typeSignature(obj.name); return Type.OBJECT;
         }
         if (expr instanceof Ast.Member member) {
-            if(member.name.equals("размер") && !member.safe) {
+            if ((member.name.equals("class") || member.name.equals("класс")) && !member.safe) {
+                Ast.Name root = classReceiverRoot(member.object);
+                if (root != null && lookupIfPresent(root.name) == null &&
+                        (currentClass == null || resolveField(currentClass, root.name) == null)) {
+                    String targetName = classReceiverText(member.object);
+                    if (targetName != null) return resolveClassLiteral(targetName, member.token, member);
+                }
+            }
+            if((member.name.equals("размер") || member.name.equals("length")) && !member.safe) {
                 Type collection=expr(member.object);
                 if(collection.nullable())fail(member.token,"ИРК-NULL-0001","Обращение к nullable-коллекции требует проверки на пусто");
                 String signature=member.object.genericType;
-                if(signature!=null && GenericTypes.parse(signature).collection()) {
+                if(member.name.equals("размер") && signature!=null && GenericTypes.parse(signature).collection()) {
                     member.collectionSizeProperty=true;
                     expr.type=Type.INT;
                     return Type.INT;
                 }
-                Class<?> maybeArray=interop.load(member.object.className==null?"":member.object.className);
-                if(maybeArray!=null && maybeArray.isArray()) {
+                JavaInterop.JavaType maybeArray=interop.load(member.object.className==null?"":member.object.className);
+                if((maybeArray!=null && maybeArray.isArray()) || irkutArrayElement(member.object.className)!=null) {
                     if(member.object.platformNullable)
                         fail(member.token,"ИРК-NULL-0001","Java-массив может быть пусто; используйте проверить_не_пусто");
                     member.javaArrayLength=true;
@@ -1832,11 +4069,10 @@ public final class SemanticAnalyzer {
             }
             ClassSymbol staticOwner=classReceiver(member.object);
             boolean staticJava = false;
-            Class<?> receiverClass = null;
-            if (staticOwner==null && member.object instanceof Ast.Name name && lookupIfPresent(name.name)==null &&
-                (currentClass==null || resolveField(currentClass,name.name)==null)) {
-                receiverClass=javaClass(name.name,name.token);
-                if(receiverClass!=null){name.javaClass=receiverClass.getName();name.type=Type.OBJECT;name.className=name.javaClass;staticJava=true;}
+            JavaInterop.JavaType receiverClass = null;
+            if (staticOwner==null) {
+                receiverClass=javaClassReceiver(member.object);
+                if(receiverClass!=null) staticJava=true;
             }
             if(!staticJava && staticOwner==null) {
                 Type receiver=expr(member.object);
@@ -1855,20 +4091,59 @@ public final class SemanticAnalyzer {
                 if(staticJava && member.safe)fail(member.token,"ИРК-NULL-0004","?. неприменим к имени Java-класса");
                 member.javaField=interop.field(receiverClass,member.name,staticJava);
                 if(member.javaField==null && !staticJava && currentClass!=null && currentClass.externalParent!=null &&
-                    receiverClass.isAssignableFrom(currentClass.externalParent) &&
+                    interop.isAssignable(receiverClass, currentClass.externalParent) &&
                     (member.object instanceof Ast.Name name && (name.name.equals("это") || name.name.equals("родитель"))))
                     member.javaField=interop.inheritedProtectedField(receiverClass,member.name,false);
+                if(member.javaField==null) {
+                    member.binaryProperty=interop.binaryProperty(receiverClass,member.name,staticJava);
+                    if(member.binaryProperty!=null) {
+                        var getter=member.binaryProperty.getter();
+                        var propMeta=interop.readIrkutMethodMetadata(getter.owner(),getter.name(),getter.descriptor());
+                        if(propMeta.isPresent() && propMeta.get().moduleInternal() && !propMeta.get().module().equals(moduleNow()))
+                            fail(member.token,"ИРК-ДОСТ-0002","Внутреннее свойство другого модуля недоступно: "+member.name);
+                        expr.type=JavaInterop.type(getter.result());
+                        Type metadata=JavaInterop.metadataType(interop.readIrkutMethodMetadata(getter.owner(),getter.name(),getter.descriptor()),"returnType");
+                        if(metadata!=null)expr.type=metadata;
+                        expr.className=expr.type.base()==Type.OBJECT?getter.result().getName():null;
+                        String generic=resolvedJavaGeneric(getter.genericResult(),javaMemberBindings(receiverClass,member.object,getter.owner(),member.token));
+                        if(generic!=null) {
+                            expr.type=typeOf(generic,member.token);
+                            expr.className=expr.type.base()==Type.OBJECT?canonicalClass(generic,member.token):null;
+                            expr.genericType=typeSignature(generic);
+                        }
+                        var nullness=interop.returnNullness(getter);
+                        if(nullness==JavaInterop.Nullness.NULLABLE || member.safe)expr.type=expr.type.asNullable();
+                        expr.platformNullable=nullness==JavaInterop.Nullness.PLATFORM && !getter.result().isPrimitive() && !member.safe;
+                        return expr.type;
+                    }
+                }
                 if(member.javaField==null || !JavaInterop.supported(member.javaField.result()))
                     fail(member.token,"ИРК-JVM-0002","Нет доступного Java-поля: "+member.name);
                 expr.type=JavaInterop.type(member.javaField.result());
+                var fieldMeta = interop.readIrkutFieldMetadata(member.javaField.owner(),member.javaField.name(),member.javaField.descriptor());
+                if(fieldMeta.isPresent() && fieldMeta.get().moduleInternal() && !fieldMeta.get().module().equals(moduleNow()))
+                    fail(member.token,"ИРК-ДОСТ-0002","Внутреннее поле недоступно: " + member.name);
+                Type binaryType=JavaInterop.metadataType(fieldMeta,"fieldType");
+                if(binaryType!=null)expr.type=binaryType;
                 if(member.safe && expr.type!=Type.VOID) expr.type=expr.type.asNullable();
                 expr.className=expr.type.base()==Type.OBJECT?member.javaField.result().getName():null;
                 expr.platformNullable=!member.javaField.result().isPrimitive() && !member.safe;
+                String genericField = resolvedJavaGeneric(interop.fieldGenericSignature(member.javaField),
+                    javaMemberBindings(receiverClass, member.object, member.javaField.owner(), member.token));
+                if (genericField != null) {
+                    expr.type = typeOf(genericField, member.token).asNullable();
+                    expr.className = expr.type.base()==Type.OBJECT ? canonicalClass(genericField, member.token) : null;
+                    expr.genericType = typeSignature(genericField);
+                    expr.platformNullable = false;
+                }
                 if(!member.javaField.result().isPrimitive()) {
                     JavaInterop.Nullness nullness=interop.fieldNullness(member.javaField);
                     if(nullness==JavaInterop.Nullness.NULLABLE) {
                         expr.type=expr.type.asNullable();expr.platformNullable=false;
-                    } else if(nullness==JavaInterop.Nullness.NONNULL)expr.platformNullable=false;
+                    } else if(nullness==JavaInterop.Nullness.NONNULL) {
+                        expr.platformNullable=false;
+                        if (genericField != null && !member.safe) expr.type=expr.type.base();
+                    }
                 }
                 return expr.type;
             }
@@ -1880,6 +4155,8 @@ public final class SemanticAnalyzer {
             if(staticOwner==null && field.staticMember)fail(member.token,"ИРК-ДОСТ-0002","К общему полю обращайтесь через имя класса: "+member.name);
             if(member.safe && field.staticMember)fail(member.token,"ИРК-NULL-0004","?. неприменим к общему полю");
             checkStaticInitializationOrder(field,member.token);
+            if (field.syntax.moduleInternal && !classes.get(field.ownerClass).syntax.module.equals(moduleNow()))
+                fail(member.token,"ИРК-ДОСТ-0002","Внутреннее поле недоступно: "+member.name);
             if (!canAccess(field.ownerClass,field.publicAccess,field.protectedAccess,member.object))
                 fail(member.token, "ИРК-ДОСТ-0001", "Поле приватное: " + member.name);
             member.field=field;
@@ -1894,11 +4171,10 @@ public final class SemanticAnalyzer {
         if (expr instanceof Ast.MethodCall call) {
             ClassSymbol staticOwner=classReceiver(call.object);
             boolean staticJava=false;
-            Class<?> receiverClass=null;
-            if (staticOwner==null && call.object instanceof Ast.Name name && lookupIfPresent(name.name)==null &&
-                (currentClass==null || resolveField(currentClass,name.name)==null)) {
-                receiverClass=javaClass(name.name,name.token);
-                if(receiverClass!=null){name.javaClass=receiverClass.getName();name.type=Type.OBJECT;name.className=name.javaClass;staticJava=true;}
+            JavaInterop.JavaType receiverClass=null;
+            if (staticOwner==null) {
+                receiverClass=javaClassReceiver(call.object);
+                if(receiverClass!=null) staticJava=true;
             }
             Type receiver = (staticJava || staticOwner!=null) ? Type.OBJECT : expr(call.object);
             if(!staticJava && staticOwner==null && (receiver.base()==Type.OBJECT || receiver.base()==Type.STRING))
@@ -1921,55 +4197,103 @@ public final class SemanticAnalyzer {
                 expr.platformNullable=!call.javaArrayComponent.isPrimitive();
                 return expr.type;
             }
+            if (receiverClass == null && staticOwner == null && call.indexSyntax) {
+                String irkutElem = irkutArrayElement(call.object.className);
+                if (irkutElem != null) {
+                    if (call.arguments.size() != 1 || call.arguments.getFirst().name() != null
+                            || expr(call.arguments.getFirst().value()) != Type.INT)
+                        fail(call.token, "ИРК-ТИП-0601", "Индекс массива должен быть целым");
+                    call.javaArrayComponent = interop.load("java.lang.Object");
+                    expr.type = Type.OBJECT;
+                    expr.className = irkutElem;
+                    expr.platformNullable = false;
+                    return expr.type;
+                }
+            }
             if(receiverClass!=null) {
                 if(staticJava && call.safe)fail(call.token,"ИРК-NULL-0004","?. неприменим к статическому Java-вызову");
                 List<Type> types=new ArrayList<>();List<String> names=new ArrayList<>();
+                List<JavaInterop.ArgHint> hints=new ArrayList<>();
                 for(Ast.Argument argument:call.arguments) {
-                    if(argument.name()!=null) fail(argument.token(),"ИРК-JVM-0002","Именованные аргументы Java-методов не поддерживаются");
-                    types.add(expr(argument.value()));names.add(argument.value().className);
+                    
+                    if (isFunctionalExpr(argument.value())) {
+                        types.add(null); names.add(null); hints.add(functionalArgHint(argument.value()));
+                    } else {
+                        types.add(expr(argument.value())); names.add(argument.value().className);
+                        hints.add(argHint(argument.value()));
+                    }
                 }
                 CollectionResult collectionResult=null;
                 if(!staticJava && call.object.genericType!=null && GenericTypes.parse(call.object.genericType).collection()) {
                     collectionResult=collectionCall(call,call.object.genericType);
                     if(collectionResult==null)fail(call.token,"ИРК-ОБОБ-0002","Неизвестный метод типизированной коллекции: "+call.name);
                 }
-                final Class<?> javaOwner=receiverClass; final boolean javaStatic=staticJava;
-                call.javaMethod=resolveJava(call.token,()->interop.method(javaOwner,call.name,javaStatic,types,names));
-                if(call.javaMethod==null && !javaStatic && currentClass!=null && currentClass.externalParent!=null &&
-                    javaOwner.isAssignableFrom(currentClass.externalParent) &&
+                final JavaInterop.JavaType javaOwner=receiverClass; final boolean javaStatic=staticJava;
+                boolean named=call.arguments.stream().anyMatch(a->a.name()!=null);
+                call.javaMethod=named?null:resolveJava(call.token,()->interop.method(javaOwner,call.name,javaStatic,types,names,hints));
+                if(call.javaMethod==null) {
+                    var binary=resolveJava(call.token,()->interop.binaryMethod(javaOwner,call.name,javaStatic,call.arguments.stream().map(Ast.Argument::name).toList(),types,names,hints));
+                    if(binary!=null){call.javaMethod=binary.method();call.binaryMethodPlan=binary.plan();}
+                }
+                if(call.javaMethod==null && !named && !javaStatic && currentClass!=null && currentClass.externalParent!=null &&
+                    interop.isAssignable(javaOwner, currentClass.externalParent) &&
                     (call.object instanceof Ast.Name name && (name.name.equals("это") || name.name.equals("родитель"))))
-                    call.javaMethod=resolveJava(call.token,()->interop.inheritedProtectedMethod(javaOwner,call.name,types,names));
+                    call.javaMethod=resolveJava(call.token,()->interop.inheritedProtectedMethod(javaOwner,call.name,types,names,hints));
                 if(call.javaMethod==null || !call.javaMethod.supportedArguments() ||
                     !JavaInterop.supported(call.javaMethod.result()))
                     fail(call.token,"ИРК-JVM-0002","Нет поддерживаемого Java-метода: "+receiverClass.getName()+"."+call.name);
+                var methodMeta = interop.readIrkutMethodMetadata(call.javaMethod.owner(), call.javaMethod.name(), call.javaMethod.descriptor());
+                if (methodMeta.isPresent() && methodMeta.get().moduleInternal() && !methodMeta.get().module().equals(moduleNow()))
+                    fail(call.token,"ИРК-ДОСТ-0002","Внутренний метод другого модуля недоступен: "+call.name);
+                java.util.Map<String, JavaInterop.GenericSig> recvBindings =
+                        javaStatic ? java.util.Map.of() : javaReceiverBindings(javaOwner, call.object.genericType, call.token);
+                JavaCallGenerics callGenerics = javaCallGenerics(call, javaOwner);
                 for(int i=0;i<call.arguments.size();i++) {
                     Ast.Expr actual=call.arguments.get(i).value();
-                    if(interop.parameterNullness(call.javaMethod,i)==JavaInterop.Nullness.NONNULL &&
+                    int parameter=call.binaryMethodPlan==null?i:call.binaryMethodPlan.parameterForArgument(i);
+                    if (isFunctionalExpr(actual)) {
+                        JavaInterop.JavaType paramCls = call.javaMethod.argumentType(parameter);
+                        JavaInterop.GenericSig gParam = call.javaMethod.genericArgumentType(parameter);
+                        analyzeFunctional(actual, resolveLambdaTargetFromJava(paramCls, gParam, recvBindings, actual.token));
+                        continue;
+                    }
+                    if (collectionResult == null) applyJavaLiteralNarrowing(actual, call.javaMethod.argumentType(parameter), actual.token);
+                    if(interop.parameterNullness(call.javaMethod,parameter)==JavaInterop.Nullness.NONNULL &&
                         (actual.type==Type.NULL || actual.type.nullable() || actual.platformNullable))
                         fail(actual.token,"ИРК-NULL-0003","Аргумент Java-параметра с @NonNull/@NullMarked может быть пустым: "+call.name);
                     // Java parameterized types carry constraints that disappear from JVM descriptors.
                     // Enforce known type arguments before invoking the erased Java method.
                     Ast.Expr argument=call.arguments.get(i).value();
-                    if(!javaParameterizedArgumentCompatible(argument,call.javaMethod.genericArgumentType(i)))
+                    if(!javaParameterizedArgumentCompatible(argument,call.javaMethod.genericArgumentType(parameter)))
                         fail(argument.token,"ИРК-ОБОБ-0001","Несовместимый Java generic-аргумент: "+
-                            argument.genericType+" не удовлетворяет "+call.javaMethod.genericArgumentType(i).getTypeName());
-                    String expectedJavaGeneric=resolvedJavaGeneric(call.javaMethod.genericArgumentType(i),
-                        javaOwner,call.object.genericType);
+                            argument.genericType+" не удовлетворяет "+call.javaMethod.genericArgumentType(parameter).typeName());
+                    JavaInterop.GenericSig formal = call.javaMethod.genericArgumentType(parameter);
+                    if (formal instanceof JavaInterop.TypeVarSig variable && callGenerics.bounds().containsKey(variable.name())) {
+                        for (var bound : callGenerics.bounds().get(variable.name())) {
+                            String constraint = javaGenericReference(interop.fromClassfileSig(bound), callGenerics.resultBindings());
+                            checkJavaGenericBound(argument, constraint, argument.token);
+                        }
+                        continue;
+                    }
+                    String expectedJavaGeneric=resolvedJavaGeneric(formal, callGenerics.classBindings());
                     if(expectedJavaGeneric==null)continue;
                     Type expected=typeOf(expectedJavaGeneric,call.token);
-                    if(!assignable(argument.type,expected) ||
+                    if(!javaGenericValueAssignable(argument.type,expected) ||
                         (expected.base()==Type.OBJECT && !classesCompatible(argument.className,canonicalClass(expectedJavaGeneric,call.token))) ||
                         !genericAssignable(argument,typeSignature(expectedJavaGeneric),argument.token))
                         fail(argument.token,"ИРК-ОБОБ-0001","Java generic-параметр требует "+expectedJavaGeneric);
                 }
                 expr.type=JavaInterop.type(call.javaMethod.result());
+                Type binaryType=JavaInterop.metadataType(interop.readIrkutMethodMetadata(call.javaMethod.owner(),call.javaMethod.name(),call.javaMethod.descriptor()),"returnType");
+                if(binaryType!=null)expr.type=binaryType;
                 if(call.safe && expr.type!=Type.VOID) expr.type=expr.type.asNullable();
                 expr.className=expr.type.base()==Type.OBJECT ? call.javaMethod.result().getName():null;
                 expr.platformNullable=collectionResult==null && !call.javaMethod.result().isPrimitive() && !call.safe;
                 if(call.javaMethod.owner().startsWith("иркут/время/") ||
                    call.javaMethod.owner().equals("иркут/файлы/Файлы") ||
                    call.javaMethod.owner().equals("иркут/текст/Текст") ||
-                   call.javaMethod.owner().equals("иркут/основа/Аргументы"))
+                   call.javaMethod.owner().equals("иркут/основа/Аргументы") ||
+                   (call.javaMethod.owner().equals("java/lang/Enum") && (call.name.equals("name") || call.name.equals("toString"))))
                     expr.platformNullable=false;
                 if(call.javaMethod.owner().equals("иркут/основа/Аргументы") && call.name.equals("получить")) {
                     expr.genericType="Массив<строка>";
@@ -1981,7 +4305,7 @@ public final class SemanticAnalyzer {
                 if(call.javaMethod.owner().equals("иркут/текст/Текст") && call.name.equals("разделить")) {
                     expr.genericType="Список<строка>";
                 }
-                String javaGenericReturn=resolvedJavaGeneric(call.javaMethod.genericResult(),javaOwner,call.object.genericType);
+                String javaGenericReturn=resolvedJavaGeneric(call.javaMethod.genericResult(),callGenerics.resultBindings());
                 if(javaGenericReturn!=null) {
                     expr.type=typeOf(javaGenericReturn,call.token).asNullable();
                     // These runtime factories have an established non-null contract.
@@ -2006,6 +4330,7 @@ public final class SemanticAnalyzer {
                         expr.platformNullable=false;
                     } else if(nullness==JavaInterop.Nullness.NONNULL) {
                         expr.platformNullable=false;
+                        if (javaGenericReturn != null && !call.safe) expr.type=expr.type.base();
                     }
                 }
                 return expr.type;
@@ -2021,9 +4346,13 @@ public final class SemanticAnalyzer {
             for (Ast.Argument arg:call.arguments) {
                 if(arg.name()!=null && !seenArguments.add(arg.name()))
                     fail(arg.token(),"ИРК-ФУН-0007","Повторный аргумент: "+arg.name());
-                Type actual=expr(arg.value());
-                if(actual==Type.VOID)fail(arg.token(),"ИРК-ТИП-0601","Аргумент не может быть ничего");
-                args.add(actual);
+                if (isFunctionalExpr(arg.value())) {
+                    args.add(null);
+                } else {
+                    Type actual=expr(arg.value());
+                    if(actual==Type.VOID)fail(arg.token(),"ИРК-ТИП-0601","Аргумент не может быть ничего");
+                    args.add(actual);
+                }
             }
             FunctionSymbol chosen=null;
             int[] chosenMapping=null;
@@ -2054,6 +4383,18 @@ public final class SemanticAnalyzer {
                     if(at<0 || at>=n || used[at]){good=false;break;}
                     used[at]=true;mapping[i]=at;
                     String formal=substitute(candidate.syntax.parameters.get(at).typeName,ownerBindings);
+                    if (supplied.value() instanceof Ast.Lambda lam) {
+                        String requiredName=substitute(formal,bindings);
+                        LambdaTarget lt = resolveLambdaTargetFromName(requiredName, call.token);
+                        if (lt == null || lt.paramTypes().size() != lam.parameters.size()) { good = false; break; }
+                        continue;
+                    }
+                    if (supplied.value() instanceof Ast.MethodRef) {
+                        String requiredName=substitute(formal,bindings);
+                        LambdaTarget lt = resolveLambdaTargetFromName(requiredName, call.token);
+                        if (lt == null) { good = false; break; }
+                        continue;
+                    }
                     if(!ownParams.isEmpty() && referencesTypeVar(formal,ownParams) &&
                         !inferBinding(formal,expressionTypeName(supplied.value()),bindings,ownParams)) {good=false;break;}
                     String requiredName=substitute(formal,bindings);
@@ -2078,7 +4419,15 @@ public final class SemanticAnalyzer {
             }
             if(ambiguous) fail(call.token,"ИРК-ФУН-0005","Неоднозначный вызов метода: "+call.name);
             if(chosen==null) fail(call.token,"ИРК-ФУН-0006","Нет подходящего метода: "+call.name);
+            for (int i = 0; i < call.arguments.size(); i++) {
+                if (isFunctionalExpr(call.arguments.get(i).value())) {
+                    String requiredName = substitute(chosen.syntax.parameters.get(chosenMapping[i]).typeName, chosenBindings);
+                    analyzeFunctional(call.arguments.get(i).value(), resolveLambdaTargetFromName(requiredName, call.arguments.get(i).token()));
+                }
+            }
             if(chosen.returnType==null) ensureAnalyzed(chosen);
+            if(chosen.syntax.moduleInternal && !chosen.syntax.module.equals(moduleNow()))
+                fail(call.token,"ИРК-ДОСТ-0002","Внутренний метод недоступен: "+call.name);
             if(!canAccess(chosen.ownerClass,chosen.publicAccess,chosen.protectedAccess,call.object))
                 fail(call.token,"ИРК-ДОСТ-0001","Метод приватный: "+call.name);
             if(call.object instanceof Ast.Name obj && obj.name.equals("родитель") && chosen.syntax.abstractMethod)
@@ -2093,6 +4442,9 @@ public final class SemanticAnalyzer {
         }
         if (expr instanceof Ast.Call call) {
             Type castTarget = switch(call.name) {
+                case "байт" -> Type.BYTE;
+                case "целое16" -> Type.SHORT;
+                case "символ" -> Type.CHAR;
                 case "целое32" -> Type.INT;
                 case "целое64" -> Type.LONG;
                 case "дробное32" -> Type.FLOAT;
@@ -2103,8 +4455,8 @@ public final class SemanticAnalyzer {
                 if(call.arguments.size()!=1 || call.arguments.getFirst().name()!=null)
                     fail(call.token,"ИРК-ФУН-0006","Числовое преобразование требует один позиционный аргумент");
                 Type actual=expr(call.arguments.getFirst().value());
-                if(!actual.numeric() && actual!=Type.STRING)
-                    fail(call.token,"ИРК-ТИП-0601","Числовое преобразование требует число или строку");
+                if(!actual.numeric() && actual!=Type.CHAR && actual!=Type.STRING)
+                    fail(call.token,"ИРК-ТИП-0601","Числовое преобразование требует число, символ или строку");
                 call.builtinNumericCast=castTarget;
                 expr.type=castTarget;
                 return castTarget;
@@ -2134,12 +4486,21 @@ public final class SemanticAnalyzer {
             for (Ast.Argument argument : call.arguments) {
                 if (argument.name() != null && !namedSeen.add(argument.name()))
                     fail(argument.token(), "ИРК-ФУН-0007", "Повторный именованный аргумент: " + argument.name());
-                Type actual = expr(argument.value());
-                if (actual == Type.VOID) fail(argument.token(), "ИРК-ТИП-0601", "Аргумент не может иметь тип ничего");
-                args.add(actual);
+                if (isFunctionalExpr(argument.value())) {
+                    args.add(null);
+                } else {
+                    Type actual = expr(argument.value());
+                    if (actual == Type.VOID) fail(argument.token(), "ИРК-ТИП-0601", "Аргумент не может иметь тип ничего");
+                    args.add(actual);
+                }
             }
             Symbol callee = lookupIfPresent(call.name);
             if(callee!=null) {
+                for (int i = 0; i < call.arguments.size(); i++) {
+                    if (isFunctionalExpr(call.arguments.get(i).value())) {
+                        args.set(i, analyzeFunctional(call.arguments.get(i).value(), null));
+                    }
+                }
                 String signature=callee.type==Type.FUNCTION?"java.util.function.IntUnaryOperator":callee.className;
                 String expected=switch(signature==null?"":signature) {
                     case "java.lang.Runnable" -> "";
@@ -2184,6 +4545,22 @@ public final class SemanticAnalyzer {
                     }
                     if(idx<0 || idx>=n || used[idx]) { valid=false;break; }
                     String formal=candidate.syntax.parameters.get(idx).typeName;
+                    if (argument.value() instanceof Ast.Lambda lam) {
+                        String expectedName = substitute(formal, bindings);
+                        LambdaTarget lt = resolveLambdaTargetFromName(expectedName, call.token);
+                        if (lt == null || lt.paramTypes().size() != lam.parameters.size()) { valid = false; break; }
+                        used[idx] = true;
+                        mapping[i] = idx;
+                        continue;
+                    }
+                    if (argument.value() instanceof Ast.MethodRef) {
+                        String expectedName = substitute(formal, bindings);
+                        LambdaTarget lt = resolveLambdaTargetFromName(expectedName, call.token);
+                        if (lt == null) { valid = false; break; }
+                        used[idx] = true;
+                        mapping[i] = idx;
+                        continue;
+                    }
                     if(!candidate.syntax.typeParameters.isEmpty() &&
                         candidate.syntax.typeParameters.stream().anyMatch(t->formal.equals(t)||formal.startsWith(t+"?")||formal.contains("<"+t)||formal.contains(","+t)) &&
                         !inferBinding(formal,expressionTypeName(call.arguments.get(i).value()),bindings,
@@ -2220,6 +4597,12 @@ public final class SemanticAnalyzer {
             }
             if (ambiguous) fail(call.token, "ИРК-ФУН-0005", "Неоднозначная перегрузка функции: " + call.name);
             if (selected == null) fail(call.token, "ИРК-ФУН-0006", "Нет подходящей сигнатуры функции: " + call.name);
+            for (int i = 0; i < call.arguments.size(); i++) {
+                if (isFunctionalExpr(call.arguments.get(i).value())) {
+                    String expectedName = substitute(selected.syntax.parameters.get(selectedMap[i]).typeName, selectedBindings);
+                    analyzeFunctional(call.arguments.get(i).value(), resolveLambdaTargetFromName(expectedName, call.arguments.get(i).token()));
+                }
+            }
             if (selected.returnType == null) ensureAnalyzed(selected);
             if(!satisfiesBounds(selected.syntax.typeParameters,selected.syntax.typeBounds,selectedBindings,call.token))
                 fail(call.token,"ИРК-ОБОБ-0004","Аргументы не удовлетворяют ограничениям функции: "+call.name);
@@ -2245,8 +4628,12 @@ public final class SemanticAnalyzer {
             Type type;
             if (literal.value == null) type = Type.NULL;
             else if (literal.value instanceof Boolean) type = Type.BOOL;
+            else if (literal.value instanceof Character) type = Type.CHAR;
             else if (literal.value instanceof String) type = Type.STRING;
-            else if (literal.value instanceof Double value) {
+            else if (literal.value instanceof Float value) {
+                if (!Float.isFinite(value)) fail(expr.token, "ИРК-ТИП-0601", "Числовой литерал за пределами дробное32");
+                type = Type.FLOAT;
+            } else if (literal.value instanceof Double value) {
                 if (!Double.isFinite(value)) fail(expr.token, "ИРК-ТИП-0601", "Числовой литерал за пределами дробное64");
                 type = Type.DOUBLE;
             } else {
@@ -2274,11 +4661,13 @@ public final class SemanticAnalyzer {
                 if(currentFunction!=null && currentFunction.staticMember && !name.field.staticMember)
                     fail(name.token,"ИРК-ДОСТ-0002","Поле экземпляра требует объект: "+name.name);
                 checkStaticInitializationOrder(name.field,name.token);
+                if(name.field.syntax.moduleInternal && !classes.get(name.field.ownerClass).syntax.module.equals(moduleNow()))
+                    fail(name.token,"ИРК-ДОСТ-0002","Внутреннее поле недоступно: "+name.name);
                 if(!canAccess(name.field.ownerClass,name.field.publicAccess,name.field.protectedAccess,null))
                     fail(name.token,"ИРК-ДОСТ-0001","Поле родителя приватное: "+name.name);
                 expr.type=name.field.type; expr.className=name.field.className;expr.genericType=name.field.genericType; return expr.type;
             }
-            Class<?> external=javaClass(name.name,name.token);
+            JavaInterop.JavaType external=javaClass(name.name,name.token);
             if(external!=null) {
                 fail(name.token,"ИРК-ТИП-0601","Имя Java-класса не является значением: "+name.name);
             }
@@ -2300,9 +4689,12 @@ public final class SemanticAnalyzer {
             if (unary.operator.equals("не") || unary.operator.equals("!")) {
                 if (operand != Type.BOOL) fail(unary.token, "ИРК-ТИП-0601", "Логическое НЕ требует логическое");
                 expr.type = Type.BOOL;
+            } else if (unary.operator.equals("~")) {
+                if (!operand.integral()) fail(unary.token, "ИРК-ТИП-0601", "Побитовое НЕ (~) требует целое число");
+                expr.type = operand == Type.LONG ? Type.LONG : Type.INT;
             } else {
-                if (!operand.numeric()) fail(unary.token, "ИРК-ТИП-0601", "Унарный оператор требует число");
-                expr.type = operand;
+                if (!operand.numeric() && operand != Type.CHAR) fail(unary.token, "ИРК-ТИП-0601", "Унарный оператор требует число");
+                expr.type = (operand == Type.BYTE || operand == Type.SHORT || operand == Type.CHAR) ? Type.INT : operand;
             }
             return expr.type;
         }
@@ -2339,7 +4731,7 @@ public final class SemanticAnalyzer {
         } else if (List.of("==", "!=").contains(op)) {
             if (left == Type.FUNCTION || right == Type.FUNCTION)
                 fail(binary.token, "ИРК-РЕАЛ-0001", "Сравнение значений функций пока не реализовано");
-            if (left != right && !(left.numeric() && right.numeric() && commonNumber(left, right) != null)
+            if (left != right && !((left.numeric() || left == Type.CHAR) && (right.numeric() || right == Type.CHAR) && commonNumber(left, right) != null)
                 && !(left.reference() && right.reference() && (left==Type.NULL || right==Type.NULL ||
                      left.base()==right.base() || left.base()==Type.OBJECT || right.base()==Type.OBJECT))) {
                 fail(binary.token, "ИРК-ТИП-0601", "Несовместимые типы сравнения");
@@ -2350,6 +4742,18 @@ public final class SemanticAnalyzer {
             expr.type = Type.BOOL;
         } else if (op.equals("+") && (left == Type.STRING || right == Type.STRING)) {
             expr.type = Type.STRING;
+        } else if (List.of("|", "&", "^").contains(op)) {
+            if (left == Type.BOOL && right == Type.BOOL) {
+                expr.type = Type.BOOL;
+            } else {
+                if (!left.integral() || !right.integral())
+                    fail(binary.token, "ИРК-ТИП-0601", "Побитовый оператор требует целые числа");
+                expr.type = (left == Type.LONG || right == Type.LONG) ? Type.LONG : Type.INT;
+            }
+        } else if (List.of("<<", ">>", ">>>").contains(op)) {
+            if (!left.integral() || !right.integral())
+                fail(binary.token, "ИРК-ТИП-0601", "Оператор сдвига требует целые числа");
+            expr.type = left == Type.LONG ? Type.LONG : Type.INT;
         } else if (op.equals("/")) {
             Type common=commonNumber(left,right);
             if(common==null) fail(binary.token,"ИРК-ТИП-0601","Дробное деление требует совместимые числа");
@@ -2365,23 +4769,36 @@ public final class SemanticAnalyzer {
     }
 
     public static Type commonNumber(Type a, Type b) {
-        if (!a.numeric() || !b.numeric()) return null;
-        if (a == b) return a;
-        if (a == Type.INT && b == Type.LONG || a == Type.LONG && b == Type.INT) return Type.LONG;
-        if (a == Type.INT && b == Type.DOUBLE || a == Type.DOUBLE && b == Type.INT) return Type.DOUBLE;
-        if (a == Type.FLOAT && b == Type.DOUBLE || a == Type.DOUBLE && b == Type.FLOAT) return Type.DOUBLE;
+        if ((!a.numeric() && a != Type.CHAR) || (!b.numeric() && b != Type.CHAR)) return null;
+        Type pa = (a == Type.BYTE || a == Type.SHORT || a == Type.CHAR) ? Type.INT : a;
+        Type pb = (b == Type.BYTE || b == Type.SHORT || b == Type.CHAR) ? Type.INT : b;
+        if (pa == pb) return pa;
+        if (pa == Type.INT && pb == Type.LONG || pa == Type.LONG && pb == Type.INT) return Type.LONG;
+        if (pa == Type.INT && pb == Type.FLOAT || pa == Type.FLOAT && pb == Type.INT) return Type.FLOAT;
+        if (pa == Type.INT && pb == Type.DOUBLE || pa == Type.DOUBLE && pb == Type.INT) return Type.DOUBLE;
+        if (pa == Type.FLOAT && pb == Type.DOUBLE || pa == Type.DOUBLE && pb == Type.FLOAT) return Type.DOUBLE;
         return null;
     }
 
     public static boolean assignable(Type source, Type target) {
-        return source == target || source == Type.INT && (target == Type.LONG || target == Type.DOUBLE)
-               || source == Type.FLOAT && target == Type.DOUBLE
-               || target.nullable() && (source==Type.NULL || assignable(source,target.base()));
+        if (source == target) return true;
+        if (target.nullable()) return source == Type.NULL || assignable(source, target.base());
+        return switch (source) {
+            case BYTE -> target == Type.SHORT || target == Type.INT || target == Type.LONG || target == Type.FLOAT || target == Type.DOUBLE;
+            case SHORT -> target == Type.INT || target == Type.LONG || target == Type.FLOAT || target == Type.DOUBLE;
+            case CHAR -> target == Type.INT || target == Type.LONG || target == Type.FLOAT || target == Type.DOUBLE;
+            case INT -> target == Type.LONG || target == Type.FLOAT || target == Type.DOUBLE;
+            case FLOAT -> target == Type.DOUBLE;
+            default -> false;
+        };
     }
 
     private static String inferredType(Ast.Expr value) {
         if(value.genericType!=null)return value.genericType;
         String result=switch(value.type.base()) {
+            case BYTE->"байт";
+            case SHORT->"целое16";
+            case CHAR->"символ";
             case INT->"целое32";
             case LONG->"целое64";
             case DOUBLE->"дробное64";
@@ -2409,6 +4826,7 @@ public final class SemanticAnalyzer {
                 if(element==null)fail(item.token,"ИРК-ОБОБ-0003","Невозможно вывести тип элемента списка");
             }
             Type target=typeOf(element,item.token);
+            actual=contextualFloatLiteral(item,actual,target,item.token);
             if(!assignable(actual,target) || !classesCompatible(item.className,target.base()==Type.OBJECT?canonicalClass(element,item.token):null)
                     || !genericAssignable(item,GenericTypes.collectionSignature(element),item.token))
                 fail(item.token,"ИРК-ОБОБ-0001","Несовместимые элементы в литерале списка; требуется "+element);
@@ -2457,6 +4875,7 @@ public final class SemanticAnalyzer {
             Ast.Expr actual=passed.value();
             GenericTypes.Reference wanted=expected.get(i);
             Type target=elementType(wanted,call.token);
+            contextualFloatLiteral(actual,actual.type,target,passed.token());
             if(!assignable(actual.type,target) || !classesCompatible(actual.className,elementClass(wanted,call.token))
                     || !genericAssignable(actual,typeSignature(wanted.canonical()),actual.token))
                 fail(passed.token(),"ИРК-ОБОБ-0001","Аргумент "+(i+1)+" требует "+wanted.canonical());
@@ -2472,184 +4891,272 @@ public final class SemanticAnalyzer {
         for(GenericTypes.Reference part:type.args())if(referencesTypeVar(part.canonical(),variables))return true;
         return false;
     }
-    private String resolvedJavaGeneric(java.lang.reflect.Type generic,Class<?> receiver,String receiverGeneric) {
-        // Preserve generic arguments on Java method results such as List<Integer>.
-        // Without this information, a later call through List<? extends Number>
-        // would see only erased java.util.List and could not be type-checked.
-        if(generic instanceof java.lang.reflect.ParameterizedType)
-            return javaGenericReference(generic,java.util.Map.of());
-        if(!(generic instanceof java.lang.reflect.TypeVariable<?> variable) ||
-           !(variable.getGenericDeclaration() instanceof Class<?> declaration))return null;
-        java.util.Map<String,String> substitutions=new java.util.LinkedHashMap<>();
-        if(receiverGeneric!=null) {
-            GenericTypes.Reference actual;
-            try {actual=GenericTypes.parse(receiverGeneric);}catch(IllegalArgumentException ignored){return null;}
-            Class<?> owner=interop.load(actual.name());
-            if(owner==null)try {owner=interop.resolve(actual.name(),importsNow());}
-                catch(IllegalArgumentException ignored){owner=null;}
-            if(owner==receiver && owner.getTypeParameters().length==actual.args().size())
-                for(int i=0;i<actual.args().size();i++)
-                    substitutions.put(owner.getTypeParameters()[i].getName(),actual.args().get(i).canonical());
-        }
-        return resolveInheritedJavaVariable(receiver,substitutions,declaration,variable.getName(),new java.util.HashSet<>());
+    // Bind variables only in the declaration that owns the member. A type variable
+    // named T in an unrelated ancestor (or in a method) is a different symbol.
+    private Map<String,String> javaMemberBindings(JavaInterop.JavaType receiver, Ast.Expr expression,
+                                                  String owner, Token token) {
+        List<JavaTypeView> views = new ArrayList<>();
+        ClassSymbol own = expression.className == null ? null : ownClassSilent(expression.className);
+        if (own != null) collectOwnJavaViews(own, classBindings(expression.genericType, own, token),
+            views, new HashSet<>(), new HashSet<>());
+        else collectJavaViews(receiver, javaArguments(expression.genericType, Map.of(), token), views, new HashSet<>());
+        return views.stream().filter(v -> v.owner().internalName().equals(owner))
+            .findFirst().map(v -> new LinkedHashMap<>(v.bindings())).orElseGet(LinkedHashMap::new);
     }
-    private String resolveInheritedJavaVariable(Class<?> current,java.util.Map<String,String> bindings,
-                                                Class<?> declaration,String variable,java.util.Set<Class<?>> visited) {
-        if(current==null || !visited.add(current))return null;
-        if(current==declaration)return bindings.get(variable);
-        java.util.List<java.lang.reflect.Type> supers=new java.util.ArrayList<>();
-        if(current.getGenericSuperclass()!=null)supers.add(current.getGenericSuperclass());
-        supers.addAll(java.util.List.of(current.getGenericInterfaces()));
-        for(java.lang.reflect.Type parent:supers) {
-            Class<?> raw;
-            java.lang.reflect.Type[] args;
-            if(parent instanceof java.lang.reflect.ParameterizedType parametrized &&
-               parametrized.getRawType() instanceof Class<?> javaClass) {
-                raw=javaClass;args=parametrized.getActualTypeArguments();
-            } else if(parent instanceof Class<?> javaClass) {
-                raw=javaClass;args=new java.lang.reflect.Type[0];
-            } else continue;
-            if(!declaration.isAssignableFrom(raw))continue;
-            java.util.Map<String,String> inherited=new java.util.LinkedHashMap<>();
-            java.lang.reflect.TypeVariable<?>[] params=raw.getTypeParameters();
-            for(int i=0;i<params.length && i<args.length;i++) {
-                String replacement=javaGenericReference(args[i],bindings);
-                if(replacement!=null)inherited.put(params[i].getName(),replacement);
-            }
-            String resolved=resolveInheritedJavaVariable(raw,inherited,declaration,variable,visited);
-            if(resolved!=null)return resolved;
-        }
+
+    private String resolvedJavaGeneric(JavaInterop.GenericSig generic, Map<String,String> bindings) {
+        if (generic instanceof JavaInterop.TypeVarSig || generic instanceof JavaInterop.ClassSig cs && !cs.typeArgs().isEmpty())
+            return javaGenericReference(generic, bindings);
         return null;
     }
-    private String javaGenericReference(java.lang.reflect.Type type,java.util.Map<String,String> bindings) {
-        if(type instanceof java.lang.reflect.TypeVariable<?> variable)return bindings.get(variable.getName());
-        if(type instanceof Class<?> cls) {
-            if(cls==String.class)return "строка";
-            if(cls==Integer.class)return "java.lang.Integer";
-            if(cls==Long.class)return "java.lang.Long";
-            if(cls==Double.class)return "java.lang.Double";
-            if(cls==Float.class)return "java.lang.Float";
-            if(cls==Boolean.class)return "java.lang.Boolean";
-            if(cls.isPrimitive())return switch(cls.getName()) {
-                case "int"->"целое32";case "long"->"целое64";case "float"->"дробное32";
-                case "double"->"дробное64";case "boolean"->"логическое";default->null;
-            };
-            return cls.getName();
+
+    private record JavaCallGenerics(Map<String,String> classBindings, Map<String,String> resultBindings,
+                                    Map<String,List<java.lang.classfile.Signature.RefTypeSig>> bounds) {}
+
+    private JavaCallGenerics javaCallGenerics(Ast.MethodCall call, JavaInterop.JavaType receiver) {
+        Map<String,String> scoped = call.javaMethod.isStatic() ? new LinkedHashMap<>() :
+            javaMemberBindings(receiver, call.object, call.javaMethod.owner(), call.token);
+        Map<String,List<java.lang.classfile.Signature.RefTypeSig>> bounds = new LinkedHashMap<>();
+        var signature = interop.genericMethodSignature(call.javaMethod);
+        if (signature != null) for (var parameter : signature.typeParameters()) {
+            scoped.remove(parameter.identifier()); // method variables shadow class variables
+            List<java.lang.classfile.Signature.RefTypeSig> constraints = new ArrayList<>();
+            parameter.classBound().ifPresent(constraints::add);
+            constraints.addAll(parameter.interfaceBounds());
+            bounds.put(parameter.identifier(), constraints);
         }
-        if(type instanceof java.lang.reflect.ParameterizedType parameterized &&
-           parameterized.getRawType() instanceof Class<?> raw) {
-            java.util.List<String> args=new java.util.ArrayList<>();
-            for(java.lang.reflect.Type arg:parameterized.getActualTypeArguments()) {
-                String resolved=javaGenericReference(arg,bindings);
-                if(resolved==null)return null;
+        Map<String,String> inferred = new LinkedHashMap<>(scoped);
+        Set<String> conflicting = new HashSet<>();
+        for (int i=0; i<call.arguments.size(); i++) {
+            if (!(call.javaMethod.genericArgumentType(call.binaryMethodPlan==null?i:call.binaryMethodPlan.parameterForArgument(i)) instanceof JavaInterop.TypeVarSig var) || !bounds.containsKey(var.name())) continue;
+            Ast.Expr argument = call.arguments.get(i).value();
+            if (isFunctionalExpr(argument) || argument.type == Type.NULL) continue;
+            String actual = inferredType(argument);
+            if (actual == null) continue;
+            String previous = inferred.putIfAbsent(var.name(), actual);
+            if (previous != null && !previous.equals(actual)) conflicting.add(var.name());
+        }
+        // A disagreement does not justify choosing one arbitrary argument type.
+        for (String name : conflicting) inferred.remove(name);
+        return new JavaCallGenerics(scoped, inferred, bounds);
+    }
+
+    // Erased reference slots receive boxed values. Numeric widening would box
+    // the original primitive (Integer instead of Long), violating the signature.
+    private static boolean javaGenericValueAssignable(Type actual, Type expected) {
+        if (actual == Type.NULL) return true;
+        if (expected.base().numeric() || expected.base()==Type.CHAR || expected.base()==Type.BOOL)
+            return actual.base()==expected.base() && (!actual.nullable() || expected.nullable());
+        return assignable(actual, expected);
+    }
+
+    private void checkJavaGenericBound(Ast.Expr argument, String expected, Token token) {
+        if (expected == null || argument.type == Type.NULL) return;
+        String actual = inferredType(argument);
+        if (actual == null) return;
+        JavaInterop.JavaType upper = genericJavaClass(GenericTypes.raw(expected));
+        JavaInterop.JavaType given = genericJavaClass(GenericTypes.raw(actual));
+        if (upper != null && (given != null ? !interop.isAssignable(upper, given) :
+                !classesCompatible(argument.className, upper.getName())))
+            fail(token,"ИРК-ОБОБ-0001","Java generic-параметр требует ограничение "+expected);
+        if (typeSignature(expected) != null) {
+            JavaInterop.GenericSig required = irkutArgToGenericSig(GenericTypes.parse(expected), token);
+            boolean matches = given != null ? matchesJavaGeneric(GenericTypes.parse(actual), required)
+                : genericAssignable(argument,typeSignature(expected),token);
+            if (!matches) fail(token,"ИРК-ОБОБ-0001","Java generic-параметр требует "+expected);
+        }
+    }
+
+    private String javaGenericReference(JavaInterop.GenericSig type, java.util.Map<String, String> bindings) {
+        if (type instanceof JavaInterop.TypeVarSig variable) return bindings.get(variable.name());
+        if (type instanceof JavaInterop.BaseSig bs) {
+            return switch (bs.primitive().getName()) {
+                case "byte" -> "байт";
+                case "short" -> "целое16";
+                case "char" -> "символ";
+                case "int" -> "целое32";
+                case "long" -> "целое64";
+                case "float" -> "дробное32";
+                case "double" -> "дробное64";
+                case "boolean" -> "логическое";
+                default -> null;
+            };
+        }
+        if (type instanceof JavaInterop.ClassSig cs) {
+            if (cs.typeArgs().isEmpty()) {
+                return "java.lang.String".equals(cs.rawBinaryName()) ? "строка" : cs.rawBinaryName();
+            }
+            java.util.List<String> args = new java.util.ArrayList<>();
+            for (JavaInterop.GenericSig arg : cs.typeArgs()) {
+                String resolved = javaGenericReference(arg, bindings);
+                if (resolved == null) return null;
                 args.add(resolved);
             }
-            return raw.getName()+"<"+String.join(",",args)+">";
-        }
-        return null;
-    }
-    // Check known Java type arguments recursively. Java generics are invariant except
-    // at explicit wildcard positions. Raw/untracked arguments remain unchecked, as in Java.
-    private boolean javaParameterizedArgumentCompatible(Ast.Expr argument,java.lang.reflect.Type required) {
-        if(!(required instanceof java.lang.reflect.ParameterizedType) || argument.genericType==null)return true;
-        GenericTypes.Reference actual;
-        try {actual=GenericTypes.parse(argument.genericType);}
-        catch(IllegalArgumentException error){return false;}
-        return matchesJavaGeneric(actual,required);
-    }
-    private Class<?> genericJavaClass(String name) {
-        return switch(name) {
-            case "строка" -> String.class;
-            case "целое32" -> Integer.class;
-            case "целое64" -> Long.class;
-            case "дробное32" -> Float.class;
-            case "дробное64" -> Double.class;
-            case "логическое" -> Boolean.class;
-            default -> interop.load(name);
-        };
-    }
-    private boolean matchesJavaGeneric(GenericTypes.Reference actual,java.lang.reflect.Type required) {
-        if(required instanceof java.lang.reflect.WildcardType wildcard) {
-            Class<?> given=genericJavaClass(actual.name());
-            if(given==null)return false;
-            for(java.lang.reflect.Type upper:wildcard.getUpperBounds()) {
-                if(upper instanceof Class<?> expected && !expected.isAssignableFrom(given))return false;
-                if(upper instanceof java.lang.reflect.ParameterizedType && !matchesJavaGeneric(actual,upper))return false;
-            }
-            for(java.lang.reflect.Type lower:wildcard.getLowerBounds()) {
-                if(lower instanceof Class<?> expected && !given.isAssignableFrom(expected))return false;
-                if(lower instanceof java.lang.reflect.ParameterizedType && !matchesJavaGeneric(actual,lower))return false;
-            }
-            return true;
-        }
-        if(required instanceof java.lang.reflect.TypeVariable<?> variable) {
-            for(java.lang.reflect.Type bound:variable.getBounds())
-                if(!matchesJavaGeneric(actual,new SimpleUpperBoundWildcard(bound)))return false;
-            return true;
-        }
-        if(required instanceof java.lang.reflect.ParameterizedType parameterized) {
-            if(!(parameterized.getRawType() instanceof Class<?> raw))return false;
-            Class<?> given=genericJavaClass(actual.name());
-            if(given==null || !raw.isAssignableFrom(given))return false;
-            if(given!=raw) {
-                // Project subclass generic arguments onto the declared Java interface
-                // (e.g. ArrayList<Integer> -> List<Integer>).
-                GenericTypes.Reference projected=projectJavaGeneric(actual,given,raw,new java.util.HashSet<>());
-                if(projected==null)return false;
-                actual=projected;
-            }
-            java.lang.reflect.Type[] expected=parameterized.getActualTypeArguments();
-            if(expected.length!=actual.args().size())return false;
-            for(int i=0;i<expected.length;i++)
-                if(!matchesJavaGeneric(actual.args().get(i),expected[i]))return false;
-            return true;
-        }
-        if(required instanceof Class<?> cls) {
-            Class<?> given=genericJavaClass(actual.name());
-            return given==cls && actual.args().isEmpty();
-        }
-        return false;
-    }
-    private GenericTypes.Reference projectJavaGeneric(GenericTypes.Reference actual,Class<?> owner,
-                                                       Class<?> requested,java.util.Set<Class<?>> visited) {
-        if(owner==requested)return actual;
-        if(!visited.add(owner))return null;
-        java.util.Map<String,String> bindings=new java.util.LinkedHashMap<>();
-        java.lang.reflect.TypeVariable<?>[] ownerVars=owner.getTypeParameters();
-        for(int i=0;i<ownerVars.length && i<actual.args().size();i++)
-            bindings.put(ownerVars[i].getName(),actual.args().get(i).canonical());
-        java.util.List<java.lang.reflect.Type> parents=new java.util.ArrayList<>();
-        if(owner.getGenericSuperclass()!=null)parents.add(owner.getGenericSuperclass());
-        parents.addAll(java.util.List.of(owner.getGenericInterfaces()));
-        for(java.lang.reflect.Type parent:parents) {
-            Class<?> raw;
-            java.lang.reflect.Type[] args;
-            if(parent instanceof java.lang.reflect.ParameterizedType parameterized &&
-               parameterized.getRawType() instanceof Class<?> rawClass) {
-                raw=rawClass;args=parameterized.getActualTypeArguments();
-            } else if(parent instanceof Class<?> rawClass) {
-                raw=rawClass;args=new java.lang.reflect.Type[0];
-            } else continue;
-            if(!requested.isAssignableFrom(raw))continue;
-            java.util.List<GenericTypes.Reference> projectedArgs=new java.util.ArrayList<>();
-            boolean complete=true;
-            for(java.lang.reflect.Type argument:args) {
-                String resolved=javaGenericReference(argument,bindings);
-                if(resolved==null) {complete=false;break;}
-                try {projectedArgs.add(GenericTypes.parse(resolved));}
-                catch(IllegalArgumentException exception){complete=false;break;}
-            }
-            if(!complete)continue;
-            GenericTypes.Reference ancestor=new GenericTypes.Reference(raw.getName(),projectedArgs,false);
-            GenericTypes.Reference projected=projectJavaGeneric(ancestor,raw,requested,visited);
-            if(projected!=null)return projected;
+            return cs.rawBinaryName() + "<" + String.join(",", args) + ">";
         }
         return null;
     }
 
-    private record SimpleUpperBoundWildcard(java.lang.reflect.Type upper) implements java.lang.reflect.WildcardType {
-        @Override public java.lang.reflect.Type[] getUpperBounds(){return new java.lang.reflect.Type[]{upper};}
-        @Override public java.lang.reflect.Type[] getLowerBounds(){return new java.lang.reflect.Type[0];}
+    private String javaViewReference(JavaInterop.GenericSig type, java.util.Map<String, String> bindings) {
+        if (type instanceof JavaInterop.TypeVarSig variable) return bindings.get(variable.name());
+        if (type instanceof JavaInterop.ArraySig as) {
+            String element=javaViewReference(as.component(),bindings); return element==null?null:element+"[]";
+        }
+        if (type instanceof JavaInterop.WildcardSig ws) {
+            return null;
+        }
+        if (type instanceof JavaInterop.BaseSig bs) {
+            return switch (bs.primitive().getName()) {
+                case "byte" -> "байт";
+                case "short" -> "целое16";
+                case "char" -> "символ";
+                case "int" -> "целое32";
+                case "long" -> "целое64";
+                case "float" -> "дробное32";
+                case "double" -> "дробное64";
+                case "boolean" -> "логическое";
+                case "void" -> "ничего";
+                default -> bs.primitive().getName();
+            };
+        }
+        if (type instanceof JavaInterop.ClassSig cs) {
+            if (cs.typeArgs().isEmpty()) {
+                return "java.lang.String".equals(cs.rawBinaryName()) ? "строка" : cs.rawBinaryName();
+            }
+            java.util.List<String> args = new java.util.ArrayList<>();
+            for (JavaInterop.GenericSig arg : cs.typeArgs()) {
+                String resolved = javaViewReference(arg, bindings);
+                if (resolved == null) return null;
+                args.add(resolved);
+            }
+            return cs.rawBinaryName() + "<" + String.join(",", args) + ">";
+        }
+        return null;
+    }
+
+    private boolean javaParameterizedArgumentCompatible(Ast.Expr argument, JavaInterop.GenericSig required) {
+        if (!(required instanceof JavaInterop.ClassSig cs) || cs.typeArgs().isEmpty() || argument.genericType == null) return true;
+        GenericTypes.Reference actual;
+        try { actual = GenericTypes.parse(argument.genericType); }
+        catch (IllegalArgumentException error) { return false; }
+        return matchesJavaGeneric(actual, required);
+    }
+
+    private JavaInterop.JavaType genericJavaClass(String name) {
+        return switch (name) {
+            case "строка" -> interop.load("java.lang.String");
+            case "байт" -> interop.load("java.lang.Byte");
+            case "целое16" -> interop.load("java.lang.Short");
+            case "символ" -> interop.load("java.lang.Character");
+            case "целое32" -> interop.load("java.lang.Integer");
+            case "целое64" -> interop.load("java.lang.Long");
+            case "дробное32" -> interop.load("java.lang.Float");
+            case "дробное64" -> interop.load("java.lang.Double");
+            case "логическое" -> interop.load("java.lang.Boolean");
+            default -> {
+                JavaInterop.JavaType direct = interop.load(name);
+                if (direct != null) yield direct;
+                try { yield interop.resolve(name, importsNow()); }
+                catch (IllegalArgumentException ignored) { yield null; }
+            }
+        };
+    }
+
+    private boolean matchesJavaGeneric(GenericTypes.Reference actual, JavaInterop.GenericSig required) {
+        if (required instanceof JavaInterop.WildcardSig wildcard) {
+            JavaInterop.JavaType given = genericJavaClass(actual.name());
+            if (given == null) {
+                ClassSymbol own = ownClassSilent(actual.name());
+                if (own != null) {
+                    if (wildcard.kind() == JavaInterop.WildcardSig.WildcardKind.EXTENDS) {
+                        if (wildcard.bound() instanceof JavaInterop.ClassSig bcs) {
+                            if (!"java.lang.Object".equals(bcs.rawBinaryName()) && !isSubclass(own, bcs.rawBinaryName(), new java.util.HashSet<>())) return false;
+                            if (!bcs.typeArgs().isEmpty()) return false;
+                        }
+                    }
+                    return wildcard.kind() != JavaInterop.WildcardSig.WildcardKind.SUPER;
+                }
+                if (actual.name().startsWith("[")) {
+                    return wildcard.kind() == JavaInterop.WildcardSig.WildcardKind.UNBOUNDED
+                        || (wildcard.kind() == JavaInterop.WildcardSig.WildcardKind.EXTENDS
+                            && wildcard.bound() instanceof JavaInterop.ClassSig bcs
+                            && "java.lang.Object".equals(bcs.rawBinaryName()));
+                }
+                return false;
+            }
+            if (wildcard.kind() == JavaInterop.WildcardSig.WildcardKind.EXTENDS) {
+                if (wildcard.bound() instanceof JavaInterop.ClassSig bcs) {
+                    JavaInterop.JavaType expected = interop.load(bcs.rawBinaryName());
+                    if (expected != null && !interop.isAssignable(expected, given)) return false;
+                    if (!bcs.typeArgs().isEmpty() && !matchesJavaGeneric(actual, bcs)) return false;
+                }
+            } else if (wildcard.kind() == JavaInterop.WildcardSig.WildcardKind.SUPER) {
+                if (wildcard.bound() instanceof JavaInterop.ClassSig bcs) {
+                    JavaInterop.JavaType expected = interop.load(bcs.rawBinaryName());
+                    if (expected != null && !interop.isAssignable(given, expected)) return false;
+                    if (!bcs.typeArgs().isEmpty() && !matchesJavaGeneric(actual, bcs)) return false;
+                }
+            }
+            return true;
+        }
+        if (required instanceof JavaInterop.TypeVarSig) {
+            return true;
+        }
+        if (required instanceof JavaInterop.ClassSig cs) {
+            JavaInterop.JavaType raw = interop.load(cs.rawBinaryName());
+            if (raw == null) return false;
+            JavaInterop.JavaType given = genericJavaClass(actual.name());
+            if (given == null || !interop.isAssignable(raw, given)) return false;
+            if (cs.typeArgs().isEmpty()) {
+                return given.equals(raw) && actual.args().isEmpty();
+            }
+            if (!given.equals(raw)) {
+                GenericTypes.Reference projected = projectJavaGeneric(actual, given, raw, new java.util.HashSet<>());
+                if (projected == null) return false;
+                actual = projected;
+            }
+            List<JavaInterop.GenericSig> expected = cs.typeArgs();
+            if (expected.size() != actual.args().size()) return false;
+            for (int i = 0; i < expected.size(); i++) {
+                if (!matchesJavaGeneric(actual.args().get(i), expected.get(i))) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private GenericTypes.Reference projectJavaGeneric(GenericTypes.Reference actual, JavaInterop.JavaType owner,
+                                                       JavaInterop.JavaType requested, java.util.Set<String> visited) {
+        if (owner.equals(requested)) return actual;
+        if (!visited.add(owner.internalName()) || owner.model() == null) return null;
+        var csig = JavaInterop.classSignatureOf(owner.model());
+        if (csig == null) return null;
+        java.util.Map<String, String> bindings = new java.util.LinkedHashMap<>();
+        var ownerVars = csig.typeParameters();
+        for (int i = 0; i < ownerVars.size() && i < actual.args().size(); i++) {
+            bindings.put(ownerVars.get(i).identifier(), actual.args().get(i).canonical());
+        }
+        java.util.List<JavaInterop.GenericSig> parents = new java.util.ArrayList<>();
+        parents.add(interop.fromClassfileSig(csig.superclassSignature()));
+        for (var isig : csig.superinterfaceSignatures()) parents.add(interop.fromClassfileSig(isig));
+        for (JavaInterop.GenericSig parent : parents) {
+            if (!(parent instanceof JavaInterop.ClassSig cs)) continue;
+            JavaInterop.JavaType raw = interop.load(cs.rawBinaryName());
+            if (raw == null || !interop.isAssignable(requested, raw)) continue;
+            java.util.List<GenericTypes.Reference> projectedArgs = new java.util.ArrayList<>();
+            boolean complete = true;
+            for (JavaInterop.GenericSig argument : cs.typeArgs()) {
+                String resolved = javaGenericReference(argument, bindings);
+                if (resolved == null) { complete = false; break; }
+                try { projectedArgs.add(GenericTypes.parse(resolved)); }
+                catch (IllegalArgumentException exception) { complete = false; break; }
+            }
+            if (!complete) continue;
+            GenericTypes.Reference ancestor = new GenericTypes.Reference(raw.getName(), projectedArgs, false);
+            GenericTypes.Reference projected = projectJavaGeneric(ancestor, raw, requested, visited);
+            if (projected != null) return projected;
+        }
+        return null;
     }
 
     private boolean inferBinding(String formal,String actual, java.util.Map<String,String> bindings,
@@ -2678,6 +5185,24 @@ public final class SemanticAnalyzer {
         GenericTypes.Reference expected;
         try {expected=GenericTypes.parse(required);}
         catch(IllegalArgumentException ignored){return false;}
+        JavaInterop.JavaType javaTarget=genericJavaClass(expected.name());
+        if(javaTarget!=null && !expected.args().isEmpty()) {
+            List<JavaTypeView> views=new ArrayList<>();
+            if(concrete!=null)collectOwnJavaViews(concrete,classBindings(expression.genericType,concrete,token),views,new HashSet<>(),new HashSet<>());
+            else collectJavaViews(interop.load(expression.className),javaArguments(expression.genericType,Map.of(),token),views,new HashSet<>());
+            if(javaTarget.model()==null)return false;
+            var sig=JavaInterop.classSignatureOf(javaTarget.model());
+            if(sig==null || sig.typeParameters().size()!=expected.args().size())return false;
+            for(var view:views)if(view.owner().equals(javaTarget)) {
+                boolean match=true;
+                for(int i=0;i<expected.args().size();i++) {
+                    String actual=view.bindings().get(sig.typeParameters().get(i).identifier());
+                    if(actual==null || !sameGenericArgument(GenericTypes.parse(actual),expected.args().get(i))) {match=false;break;}
+                }
+                if(match)return true;
+            }
+            return false;
+        }
         ClassSymbol declared=ownClassSilent(expected.name());
         if(concrete==null || declared==null || declared.syntax.typeParameters.size()!=expected.args().size())return false;
         java.util.Map<String,String> bindings=inheritedBindings(expression.genericType,concrete,declared,token);
@@ -2685,6 +5210,15 @@ public final class SemanticAnalyzer {
             String variable=declared.syntax.typeParameters.get(i);
             if(!expected.args().get(i).canonical().equals(bindings.get(variable)))return false;
         }
+        return true;
+    }
+    private boolean sameGenericArgument(GenericTypes.Reference a,GenericTypes.Reference b) {
+        if(a.nullable()!=b.nullable() || a.args().size()!=b.args().size())return false;
+        if(!a.name().equals(b.name())) {
+            var left=genericJavaClass(a.name());var right=genericJavaClass(b.name());
+            if(left==null || !left.equals(right))return false;
+        }
+        for(int i=0;i<a.args().size();i++)if(!sameGenericArgument(a.args().get(i),b.args().get(i)))return false;
         return true;
     }
     private static boolean genericCompatible(String actual,String required) {
@@ -2701,7 +5235,7 @@ public final class SemanticAnalyzer {
         if(text.endsWith("[]") || text.endsWith("[]?")) {
             String element=text.endsWith("?")?text.substring(0,text.length()-3):text.substring(0,text.length()-2);
             Type base=typeOf(element,token);
-            if(base==Type.VOID || base.nullable() && base.base().numeric())
+            if(base==Type.VOID || base.nullable() && (base.base().numeric() || base.base()==Type.CHAR || base.base()==Type.BOOL))
                 fail(token,"ИРК-ТИП-0601","Недопустимый тип элемента Java-массива: "+element);
             return text.endsWith("?")?Type.NOBJECT:Type.OBJECT;
         }
@@ -2741,8 +5275,9 @@ public final class SemanticAnalyzer {
             return generic.nullable()?Type.NOBJECT:Type.OBJECT;
         }
         if(!generic.args().isEmpty()) {
-            Class<?> external=javaClass(generic.name(),token);
-            if(external==null || external.getTypeParameters().length!=generic.args().size())
+            JavaInterop.JavaType external=javaClass(generic.name(),token);
+            int externalTypeParamCount = (external != null && external.model() != null && JavaInterop.classSignatureOf(external.model()) != null) ? JavaInterop.classSignatureOf(external.model()).typeParameters().size() : 0;
+            if(external==null || externalTypeParamCount!=generic.args().size())
                 fail(token,"ИРК-ОБОБ-0001","Неподдерживаемый Java generic-тип или число параметров: "+text);
             for(GenericTypes.Reference arg:generic.args())if(typeOf(arg.canonical(),token)==Type.VOID)
                 fail(token,"ИРК-ОБОБ-0001","Параметр Java generic не может иметь тип ничего");
@@ -2755,6 +5290,9 @@ public final class SemanticAnalyzer {
         }
         if(typeVariable(text))return Type.OBJECT;
         return switch (text) {
+            case "байт" -> Type.BYTE;
+            case "целое16" -> Type.SHORT;
+            case "символ" -> Type.CHAR;
             case "целое32" -> Type.INT;
             case "целое64" -> Type.LONG;
             case "дробное64" -> Type.DOUBLE;

@@ -20,7 +20,7 @@ public final class ProjectCommands {
             throw new IllegalArgumentException("Для имени проекта допустимы буквы, цифры, _, - и .");
         Path sources=root.resolve("src/main/irk");
         Files.createDirectories(sources);
-        Files.writeString(root.resolve("irk.toml"), "[project]\nname = \""+name+"\"\nversion = \"1.0.0\"\nkind = \"application\"\n\n[build]\ntarget = \"jvm\"\njvm_target = 21\nentry = \"src/main/irk/main.irk\"\n", StandardCharsets.UTF_8);
+        Files.writeString(root.resolve("irk.toml"), "[project]\nname = \""+name+"\"\nversion = \"1.0.0\"\nkind = \"application\"\n\n[build]\ntarget = \"jvm\"\njvm_target = 27\nentry = \"src/main/irk/main.irk\"\n", StandardCharsets.UTF_8);
         Files.writeString(sources.resolve("main.irk"),"вывести(\"Иркут\")\n",StandardCharsets.UTF_8);
         return root;
     }

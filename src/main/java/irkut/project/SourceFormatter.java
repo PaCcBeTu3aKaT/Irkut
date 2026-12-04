@@ -60,7 +60,7 @@ public final class SourceFormatter {
                 formatted.append("    ".repeat(Math.max(0,indentation-closing))).append(stripped.stripTrailing());
             }
             int delta=0;
-            boolean string=false,escaped=false;
+            boolean string=false,charLit=false,escaped=false;
             for(int i=0;i<line.length();) {
                 if(triple) {
                     if(line.startsWith("\"\"\"",i)){triple=false;i+=3;}
@@ -79,11 +79,19 @@ public final class SourceFormatter {
                     if(ch=='"')string=false;
                     continue;
                 }
+                if(charLit) {
+                    char ch=line.charAt(i++);
+                    if(escaped){escaped=false;continue;}
+                    if(ch=='\\'){escaped=true;continue;}
+                    if(ch=='\'')charLit=false;
+                    continue;
+                }
                 if(line.startsWith("###",i)){blockComment=true;i+=3;continue;}
                 char ch=line.charAt(i);
                 if(ch=='#')break;
                 if(line.startsWith("\"\"\"",i)){triple=true;i+=3;continue;}
                 if(ch=='"'){string=true;i++;continue;}
+                if(ch=='\''){charLit=true;i++;continue;}
                 if(ch=='{')delta++;
                 if(ch=='}')delta--;
                 i++;

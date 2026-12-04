@@ -45,6 +45,17 @@ public final class ControlFlow {
             return combine(block(branch.thenBlock()), branch.elseBlock() == null
                     ? result(Exit.NEXT) : block(branch.elseBlock()));
         }
+        if (statement instanceof Ast.WhenStmt when) {
+            Result combined = null;
+            boolean hasElse = false;
+            for (Ast.WhenCase c : when.cases) {
+                if (c.isElse) hasElse = true;
+                Result branch = c.blockBody == null ? result(Exit.NEXT) : block(c.blockBody);
+                combined = combined == null ? branch : combine(combined, branch);
+            }
+            if (!hasElse) combined = combined == null ? result(Exit.NEXT) : combine(combined, result(Exit.NEXT));
+            return combined == null ? result(Exit.NEXT) : combined;
+        }
         if (statement instanceof Ast.While loop) {
             Boolean condition = constantBoolean(loop.condition());
             if (Boolean.FALSE.equals(condition)) return result(Exit.NEXT);
@@ -119,6 +130,8 @@ public final class ControlFlow {
         if (statement instanceof Ast.ExpressionStmt value) return value.token();
         if (statement instanceof Ast.IndexAssign value) return value.token;
         if (statement instanceof Ast.SuperCall value) return value.token();
+        if (statement instanceof Ast.ThisCall value) return value.token();
+        if (statement instanceof Ast.WhenStmt value) return value.token;
         if (statement instanceof Ast.Function value) return value.token;
         if (statement instanceof Ast.Klass value) return value.token;
         if (statement instanceof Ast.Block value && !value.statements().isEmpty()) return token(value.statements().getFirst());

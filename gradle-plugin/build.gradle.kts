@@ -3,10 +3,10 @@ plugins {
 }
 
 group = "org.irkut"
-version = "1.0.0"
+version = "2.0.0"
 
 java {
-    toolchain.languageVersion = JavaLanguageVersion.of(21)
+    toolchain.languageVersion = JavaLanguageVersion.of(27)
 }
 
 gradlePlugin {
@@ -14,13 +14,13 @@ gradlePlugin {
         create("irkutJvm") {
             id = "org.irkut.jvm"
             implementationClass = "irkut.gradle.IrkutPlugin"
-            displayName = "Irkut JVM language integration"
-            description = "Compiles Irkut sources before Java and packages both JVM outputs"
+            displayName = "Irkut JVM 27 language integration"
+            description = "Compiles Irkut sources before Java on JDK 27 and packages multi-artifact outputs"
         }
     }
 }
 
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
-    options.release = 21
+    options.release = 27
 }

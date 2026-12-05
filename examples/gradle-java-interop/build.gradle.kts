@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.irkut.examples"
-version = "1.0.0"
+version = "2.0.0"
 
 repositories {
     mavenCentral()
@@ -15,7 +15,7 @@ dependencies {
 }
 
 java {
-    toolchain.languageVersion = JavaLanguageVersion.of(21)
+    toolchain.languageVersion = JavaLanguageVersion.of(27)
 }
 
 tasks.register<JavaExec>("runJavaClient") {

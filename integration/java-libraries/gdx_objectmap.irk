@@ -1,0 +1,19 @@
+подключить com.badlogic.gdx.utils.ObjectMap
+пусть m = новый ObjectMap<строка, целое32>()
+m.put("a", 40)
+m.put("b", 2)
+пусть v: целое32? = m.get("a")
+вывести(v)
+вывести(m.get("missing") ?? 17)
+перем sum = 0
+для e в m {
+    sum += (e.value ?? 0)
+}
+вывести(sum)
+пусть e = новый ObjectMap.Entry<строка, целое32>()
+e.key = "test"
+e.value = 42
+вывести(e.key ?? "missing")
+вывести(e.value ?? 0)
+e.value = пусто
+вывести(e.value ?? 19)

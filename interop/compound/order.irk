@@ -1,0 +1,38 @@
+подключить probe.Side
+пусть i = проверить_не_пусто(Side.receiver())
+проверить_не_пусто(Side.receiver())[Side.index()] += Side.change()
+вывести(i[0])
+вывести(Side.receivers)
+вывести(Side.indices)
+пусть a = проверить_не_пусто(Side.a)
+a[0] += Side.changeLong()
+вывести(a[0])
+пусть s = проверить_не_пусто(Side.s)
+s[0] += Side.changeText()
+вывести(s[0])
+пусть f = проверить_не_пусто(Side.f)
+f[0] += 2
+вывести(f[0])
+пусть d = проверить_не_пусто(Side.d)
+d[0] += 2
+вывести(d[0])
+попробовать { i[1] += Side.change() } поймать (e: java.lang.IndexOutOfBoundsException) { вывести(Side.calls) }
+класс C {
+    перем i: целое32 = 10
+    перем text: строка = "old"
+    функция change(): целое32 { i = 100; вернуть 3 }
+    функция changeText(): целое32 { text = "changed"; вернуть 3 }
+    функция test(): целое32 { i += это.change(); вернуть i }
+    функция testText(): строка { text += это.changeText(); вернуть text }
+}
+пусть c = новый C()
+вывести(c.test())
+вывести(c.testText())
+перем captured = 10
+пусть change: () -> целое32 = () -> { captured = 100; вернуть 3 }
+captured += change()
+вывести(captured)
+перем text = "old"
+пусть changeText: () -> целое32 = () -> { text = "changed"; вернуть 3 }
+text += changeText()
+вывести(text)

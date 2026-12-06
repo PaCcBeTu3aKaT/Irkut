@@ -1,0 +1,37 @@
+подключить javafx.application.Application
+подключить javafx.application.Platform
+подключить javafx.stage.Stage
+подключить javafx.scene.Scene
+подключить javafx.scene.Parent
+подключить javafx.scene.control.Button
+подключить javafx.fxml.FXMLLoader
+подключить javafx.fxml.FXML
+подключить javafx.event.ActionEvent
+подключить java.io.FileInputStream
+класс Контроллер {
+    @FXML
+    приватный перем кнопка: Button? = пусто
+    @FXML
+    приватная функция clicked(e: ActionEvent): ничего {
+        вывести("FXML_CLICK")
+    }
+    функция проверить(): ничего {
+        вывести(кнопка != пусто)
+        кнопка?.fire()
+    }
+}
+класс Приложение наследует Application {
+    переопределить функция start(stage: Stage): ничего {
+        пусть контроллер = новый Контроллер()
+        пусть loader = новый FXMLLoader()
+        loader.setController(контроллер)
+        пусть stream = новый FileInputStream("view.fxml")
+        пусть root = loader.load(stream) как Parent
+        stream.close()
+        stage.setScene(новый Scene(root))
+        stage.show()
+        контроллер.проверить()
+        Platform.exit()
+    }
+}
+Application.launch(Приложение.class)

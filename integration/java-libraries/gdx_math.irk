@@ -1,0 +1,12 @@
+подключить com.badlogic.gdx.math.Vector2
+подключить com.badlogic.gdx.math.MathUtils
+подключить com.badlogic.gdx.utils.Array
+пусть v = новый Vector2(3.0f, 4.0f)
+вывести(v.len())
+v.scl(2.0f)
+вывести(v.x)
+вывести(MathUtils.clamp(12, 0, 10))
+пусть a = новый Array<строка>()
+a.add("gdx")
+вывести(a.get(0))
+вывести(a.size)

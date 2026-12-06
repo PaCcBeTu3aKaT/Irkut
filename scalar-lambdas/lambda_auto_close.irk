@@ -1,0 +1,5 @@
+подключить иркут.память.*
+подключить java.util.function.Consumer
+пусть а = Арена.авто()
+пусть ф: Consumer<Арена> = x -> { x.close() }
+ф.accept(а)

@@ -1,0 +1,7 @@
+подключить иркут.память.*
+подключить java.util.function.Consumer
+подключить java.util.ArrayList
+пусть список = новый ArrayList<Арена>()
+пусть а = Арена.локальная()
+пусть ф: Consumer<Арена> = x -> { список.add(x) }
+ф.accept(а)

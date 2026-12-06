@@ -1,0 +1,22 @@
+подключить javafx.application.Application
+подключить javafx.application.Platform
+подключить javafx.stage.Stage
+подключить javafx.scene.Scene
+подключить javafx.scene.control.Button
+подключить javafx.scene.layout.StackPane
+подключить javafx.event.ActionEvent
+класс Приложение наследует Application {
+    переопределить функция start(stage: Stage): ничего {
+        пусть кнопка = новый Button("Irkut")
+        кнопка.setOnAction((e: ActionEvent) -> { вывести("CLICK") })
+        пусть root = новый StackPane()
+        root.getChildren()?.add(кнопка)
+        stage.setScene(новый Scene(root, 320.0, 200.0))
+        stage.setTitle("Irkut FX")
+        stage.show()
+        кнопка.fire()
+        вывести(stage.isShowing())
+        Platform.exit()
+    }
+}
+Application.launch(Приложение.class)

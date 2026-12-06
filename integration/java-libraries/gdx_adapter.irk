@@ -1,0 +1,11 @@
+подключить com.badlogic.gdx.ApplicationAdapter
+подключить com.badlogic.gdx.ApplicationListener
+класс Игра наследует ApplicationAdapter {
+    переопределить функция create(): ничего { вывести("create") }
+    переопределить функция render(): ничего { вывести("render") }
+    переопределить функция dispose(): ничего { вывести("dispose") }
+}
+пусть app: ApplicationListener = новый Игра()
+app.create()
+app.render()
+app.dispose()

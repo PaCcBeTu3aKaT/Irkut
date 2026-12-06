@@ -1,0 +1,25 @@
+#version 450
+struct Record {
+    float prefix;
+    vec2 v2;
+    vec3 v3;
+    float weight;
+    vec4 v4;
+    mat2 m2;
+    mat3 m3;
+    mat4 m4;
+    vec3 grid[2][2];
+    mat3 matrices[2];
+    bool enabled;
+};
+layout(std430,set=0,binding=0) buffer Data { Record records[]; } data;
+layout(std430,set=0,binding=1) buffer Vectors { vec3 vectors[]; } vs;
+layout(std430,set=0,binding=2) buffer Matrices { mat3 matrices[]; } ms;
+layout(local_size_x=1) in;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    data.records[i].v3=vs.vectors[i];
+    data.records[i].m3=ms.matrices[i];
+    data.records[i].grid[1][1]+=data.records[i].m3*data.records[i].v3;
+    data.records[i].matrices[1]=data.records[i].m3;
+}

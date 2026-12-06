@@ -1,0 +1,98 @@
+offset prefix 0
+offset v2 8
+offset v3 16
+offset weight 28
+offset v4 32
+offset m2 48
+offset m3 64
+offset m4 112
+offset grid 176
+offset matrices 240
+offset enabled 336
+stride Record 352
+stride vec3 16
+stride mat3 48
+stride row 32
+matrix m2 8
+matrix m3 16
+matrix m4 16
+matrix matrices 16
+C-offset prefix 0
+C-offset v2 4
+C-offset v3 12
+C-offset weight 24
+C-offset v4 28
+C-offset m2 44
+C-offset m3 60
+C-offset m4 96
+C-offset grid 160
+C-offset matrices 208
+C-offset enabled 280
+C-size vec2 8
+C-align vec2 4
+C-size vec3 12
+C-align vec3 4
+C-size vec4 16
+C-align vec4 4
+C-size mat2 16
+C-align mat2 4
+C-size mat3 36
+C-align mat3 4
+C-size mat4 64
+C-align mat4 4
+C-size Record 284
+C-align Record 4
+OK: 80 GPU layout, mathematics, lifetime and conversion checks
+OK: 25 C sizeof/alignof/offsetof checks and vector/matrix FFI (opt)
+/mnt/data/irkut-work/dev20/src/test/fixtures/block2/gpu-layout/layout.comp
+OK: 19 Irkut/SPIR-V offsets and strides + array element types and column-major order
+OK: GPU types, binary module, lifetime (opt)
+offset prefix 0
+offset v2 8
+offset v3 16
+offset weight 28
+offset v4 32
+offset m2 48
+offset m3 64
+offset m4 112
+offset grid 176
+offset matrices 240
+offset enabled 336
+stride Record 352
+stride vec3 16
+stride mat3 48
+stride row 32
+matrix m2 8
+matrix m3 16
+matrix m4 16
+matrix matrices 16
+C-offset prefix 0
+C-offset v2 4
+C-offset v3 12
+C-offset weight 24
+C-offset v4 28
+C-offset m2 44
+C-offset m3 60
+C-offset m4 96
+C-offset grid 160
+C-offset matrices 208
+C-offset enabled 280
+C-size vec4 16
+C-align vec4 4
+C-size vec3 12
+C-align vec3 4
+C-size vec2 8
+C-align vec2 4
+C-size Record 284
+C-align Record 4
+C-size mat4 64
+C-align mat4 4
+C-size mat3 36
+C-align mat3 4
+C-size mat2 16
+C-align mat2 4
+OK: 80 GPU layout, mathematics, lifetime and conversion checks
+OK: 25 C sizeof/alignof/offsetof checks and vector/matrix FFI (no-opt)
+/mnt/data/irkut-work/dev20/src/test/fixtures/block2/gpu-layout/layout.comp
+OK: 19 Irkut/SPIR-V offsets and strides + array element types and column-major order
+OK: GPU types, binary module, lifetime (no-opt)

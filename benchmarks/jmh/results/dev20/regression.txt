@@ -1,0 +1,31 @@
+Final dev.20: all 27 test command exit codes confirmed (Linux x86-64, JDK 27.0.1.1).
+Windows and macOS: pending actual CI runs.
+JMH short profile: both opt and no-opt completed before six non-null metadata-only updates.
+
+block2-acceptance-smoke: 0
+block2-async-smoke: 0
+block2-containers-smoke: 0
+block2-dev10-smoke: 0
+block2-dev11-smoke: 0
+block2-dev12-smoke: 0
+block2-dev13-smoke: 0
+block2-dev14-smoke: 0
+block2-dev8-smoke: 0
+block2-dev9-smoke: 0
+block2-ffi-smoke: 0
+block2-final-smoke: 0
+block2-gpu-layout-smoke: 0
+block2-memory-smoke: 0
+block2-regions-smoke: 0
+block2-std430-smoke: 0
+block2-structure-smoke: 0
+block2-value-smoke: 0
+gdx-cross-1131: 0
+gdx-cross-1142: 0
+gradle: 0
+libraries-1131: 0
+libraries-1142: 0
+parity: 0
+portable: 0
+release: 0
+scalar-spirv: 0

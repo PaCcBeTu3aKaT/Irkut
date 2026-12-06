@@ -8,8 +8,8 @@ if [ ! -f dist/irkut-compiler.jar ]; then ./scripts/build.sh; fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "Ошибка релизной проверки: $*" >&2; exit 1; }
-[ "$(./irkut --version)" = '2.0.0' ] || fail 'Неверная версия CLI'
-[ "$(./irkut запустить examples/hello.irk)" = $'Привет, Иркут!\nТекущая версия: 2.0.0' ] || fail 'Пример hello.irk'
+[ "$(./irkut --version)" = '2.1.0' ] || fail 'Неверная версия CLI'
+[ "$(./irkut запустить examples/hello.irk)" = $'Привет, Иркут!\nТекущая версия: 2.1.0' ] || fail 'Пример hello.irk'
 [ "$(./irkut запустить examples/arithmetic.irk)" = $'75\n-3\n2\n2.5' ] || fail 'Арифметика'
 [ "$(./irkut запустить examples/advanced_functions.irk)" = $'16\n8\n21' ] || fail 'Функции'
 [ "$(./irkut запустить examples/syntax_variants.irk)" = $'16\n27\n10\n6\n4\n12\n12\n22\n32' ] || fail 'Альтернативные формы функций, методов и лямбд'
@@ -110,7 +110,7 @@ EXPECTED=$'9
 [ "$(./irkut запустить --project "$TMP/Пример")" = 'Иркут' ] || fail 'Создание и запуск проекта'
 grep -q 'version = "1.0.0"' "$TMP/Пример/irk.toml" || fail 'Версия проекта'
 ./irkut проверить --project "$TMP/Пример" --diagnostics json > "$TMP/result.json"
-grep -q '"compiler_version":"2.0.0"' "$TMP/result.json" || fail 'Версия JSON'
+grep -q '"compiler_version":"2.1.0"' "$TMP/result.json" || fail 'Версия JSON'
 grep -q '"success":true' "$TMP/result.json" || fail 'JSON диагностика'
 printf '%s\n' 'вывести(НеизвестноеИмя)' > "$TMP/ошибка.irk"
 if ./irkut проверить "$TMP/ошибка.irk" --diagnostics json > "$TMP/invalid.json"; then fail 'Ошибочная программа прошла проверку'; fi
@@ -488,7 +488,7 @@ printf 'пусть х = истина как целое32\nвывести(х)\n' 
 if ./irkut проверить "$TMP/stage2_block2_bad_cast.irk" >/dev/null 2>&1; then fail 'Недопустимый cast bool->int должен отклоняться'; fi
 
 # JPMS --module-path, --add-modules, --jvm-arg and irk.toml build.module_path/add_modules/jvm_args
-mkdir -p "$TMP/jpms/src/demo.mod/demo/api" "$TMP/jpms/classes/demo.mod" "$TMP/jpms/mods" "$TMP/jpms/proj/src/main/irkut"
+mkdir -p "$TMP/jpms/src/demo.mod/demo/api" "$TMP/jpms/classes/demo.mod" "$TMP/jpms/mods" "$TMP/jpms/proj/src/main/irk"
 cat > "$TMP/jpms/src/demo.mod/module-info.java" <<'JAVA'
 module demo.mod { exports demo.api; }
 JAVA
@@ -928,8 +928,12 @@ EXPECTED='первый,второй,м1;м2;'
 [ "$(./irkut запустить "$TMP/repeat_ann/Main.irk" --classpath "$TMP/repeat_ann/classes" --no-opt --jvm-arg -Xverify:all)" = "$EXPECTED" ] || fail 'Stage 3 Block 3 @Repeatable annotations parity'
 
 "$ROOT/scripts/java-interop-smoke.sh"
+"$ROOT/scripts/java-field-compound-smoke.sh"
+"$ROOT/scripts/java-platform-null-smoke.sh"
+"$ROOT/scripts/java-cross-module-smoke.sh"
+"$ROOT/scripts/assignment-order-smoke.sh"
 "$ROOT/scripts/java-generics-smoke.sh"
 "$ROOT/scripts/block1-smoke.sh"
 "$ROOT/scripts/block1-binary-smoke.sh"
 "$ROOT/scripts/block1-final-smoke.sh"
-echo 'Релизная проверка Иркута 2.0.0 (Блок 1) пройдена.'
+echo 'Релизная проверка Иркута 2.1.0 (Блок 1) пройдена.'

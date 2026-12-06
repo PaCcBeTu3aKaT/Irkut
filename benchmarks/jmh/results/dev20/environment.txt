@@ -1,0 +1,22 @@
+Irkut 2.1.0-dev.20
+JMH 1.37
+JDK 27.0.1.1
+Linux x86_64, Debian 13
+AMD EPYC 9V74 80-Core Processor
+CPU quota 4 cores, container memory limit 4 GiB
+Single benchmark thread. All JMH tasks were run sequentially after initial regression.
+32 configurations, 96 forks, 3 warmup / 5 measurement iterations, 250 ms each.
+JVM flags: -Xms256m -Xmx512m
+GC profiler: gc
+Measured compiler SHA-256: fff16a7681d12c78f6f9021e39baa27f1ddd9feeb771d24e30eacdeb394128ca
+Final compiler SHA-256: 7a4f774741f814ebdf74feb91df13c98edf7f6d3f18c012c1296e7fff530b827
+Only six new mathematical runtime classfiles changed between the measured and final JARs; changes add nullability metadata. JMH kernels do not use these classes.
+JMH commands:
+gradle -p benchmarks/jmh --offline --no-daemon parity jmh -PjmhLibDir=/mnt/data -PirkutMode=opt -PjmhProfile=short
+gradle -p benchmarks/jmh --offline --no-daemon parity jmh -PjmhLibDir=/mnt/data -PirkutMode=no-opt -PjmhProfile=short
+
+Dependency SHA-256:
+dc0eaf2bbf0036a70b60798c785d6e03a9daf06b68b8edb0f1ba9eb3421baeb3  jmh-core-1.37.jar
+6a5604b5b804e0daca1145df1077609321687734a8b49387e49f10557c186c77  jmh-generator-annprocess-1.37.jar
+df26cc58f235f477db07f753ba5a3ab243ebe5789d9f89ecf68dd62ea9a66c28  jopt-simple-5.0.4.jar
+1e56d7b058d28b65abd256b8458e3885b674c1d588fa43cd7d1cbb9c7ef2b308  commons-math3-3.6.1.jar

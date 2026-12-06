@@ -96,7 +96,7 @@ for spec in Broken:0001 Invalid:0002 Missing:0003; do
  echo "OK rejected invalid metadata $name"
 done
 # Visibility of members in a separately compiled Irkut library.
-mkdir -p "$TMP/internal-lib/src/main/irkut"
+mkdir -p "$TMP/internal-lib/src/main/irk"
 cat > "$TMP/internal-lib/irk.toml" <<'TOML'
 [project]
 name="InternalLib"

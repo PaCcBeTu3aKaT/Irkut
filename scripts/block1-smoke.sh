@@ -11,7 +11,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "Ошибка проверки Блока 1: $*" >&2; exit 1; }
 
-[ "$(./irkut --version)" = '2.0.0' ] || fail 'Ожидалась версия 2.0.0'
+[ "$(./irkut --version)" = '2.1.0' ] || fail 'Ожидалась версия 2.1.0'
 
 mkdir -p "$TMP/test-classes"
 javac --release 27 -encoding UTF-8 -cp "$ROOT/dist/irkut-compiler.jar" -d "$TMP/test-classes" "$ROOT/src/test/java/irkut/Block1VerificationTest.java"

@@ -3,7 +3,7 @@ set -euo pipefail
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/lib/src/main/irkut" "$TMP/client"
+mkdir -p "$TMP/lib/src/main/irk" "$TMP/client"
 cat > "$TMP/lib/irk.toml" <<'TOML'
 [project]
 name = "BinaryLib"

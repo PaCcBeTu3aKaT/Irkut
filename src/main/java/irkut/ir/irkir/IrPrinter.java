@@ -41,7 +41,9 @@ public final class IrPrinter {
             .collect(Collectors.joining(", "));
         sb.append(indent).append("fn ").append(fn.name()).append("(").append(params).append(") -> ").append(fn.returnType())
           .append(" [@exec=").append(fn.executionHint()).append(", @layout=").append(fn.layoutHint()).append("] {\n");
-        if (fn.expressionBody() != null) {
+        if(fn.symbol()!=null&&fn.symbol().syntax.nativeSpec!=null){
+            sb.append(indent).append("  native ").append(fn.symbol().syntax.nativeSpec).append("\n");
+        }else if (fn.expressionBody() != null) {
             sb.append(indent).append("  return ").append(fn.expressionBody()).append("\n");
         } else {
             for (Hir.Stmt s : fn.body()) {
@@ -64,6 +66,11 @@ public final class IrPrinter {
             sb.append("fn ").append(fn.ownerClass != null ? fn.ownerClass + "." : "").append(fn.name)
               .append("(").append(params).append(") -> ").append(fn.returnType)
               .append(" effects=").append(fn.summaryEffects).append(" {\n");
+            if(fn.regionAnalysis!=null){
+                sb.append("  ; region-summary ").append(fn.regionAnalysis.summary()).append("\n");
+                if(!fn.regionAnalysis.escape().isEmpty())sb.append("  ; escape-before-opt ").append(new java.util.TreeMap<>(fn.regionAnalysis.escape())).append("\n");
+            }
+            LoopMemoryDependence.append(sb,fn);
             for (Mir.Block b : fn.blocks) {
                 int idom = fn.dominatorTree != null ? fn.dominatorTree.immediateDominator(b.id) : -1;
                 int depth = fn.loopTree != null ? fn.loopTree.loopDepthOf(b.id) : 0;

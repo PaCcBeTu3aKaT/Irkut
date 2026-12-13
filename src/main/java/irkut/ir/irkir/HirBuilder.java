@@ -128,7 +128,7 @@ public final class HirBuilder {
             methods.add(new Hir.Function("<clinit>", syntax.name, true, false, false, List.of(), List.of(),
                 IrType.VOID, "jvm", "auto", List.copyOf(body), null, syntax.token.line(), null));
         }
-        String layoutHint = extractAnnotationHint(syntax.annotations, "раскладка", "auto");
+        String layoutHint = syntax.denseType ? syntax.denseLayout : syntax.valueType ? "value:v1" : extractAnnotationHint(syntax.annotations, "раскладка", "auto");
         return new Hir.ClassDecl(
             syntax.name,
             internal,
@@ -353,6 +353,7 @@ public final class HirBuilder {
             return new Hir.AssignStmt(a.token.line(), a.name, a.operator, lowerExpr(a.value), a.symbol, a.field);
         }
         if (stmt instanceof Ast.MemberAssign ma) {
+            if(ma.denseAssignment!=null)return lowerStmt(ma.denseAssignment);
             return new Hir.MemberAssignStmt(ma.token.line(), ma, lowerExpr(ma.member.object), ma.member.name, ma.operator, lowerExpr(ma.value));
         }
         if (stmt instanceof Ast.IndexAssign ia) {
@@ -446,14 +447,22 @@ public final class HirBuilder {
             return new Hir.LocalRefExpr(line, t, n, n.name, n.symbol);
         }
         if (expr instanceof Ast.Member m) {
+            if(m.denseRead!=null)return lowerExpr(m.denseRead);
             boolean isStatic = (m.field != null && m.field.staticMember) || (m.javaField != null && m.javaField.isStatic()) || (m.binaryProperty!=null && m.binaryProperty.getter().isStatic());
             Hir.Expr recv = isStatic ? null : lowerExpr(m.object);
             return new Hir.FieldRefExpr(line, t, m, recv, m.name, m.safe, isStatic);
         }
         if (expr instanceof Ast.Unary u) {
+            if (u.operator.equals("-") && u.value instanceof Ast.Literal literal && literal.value instanceof java.math.BigInteger number) {
+                if (u.type==SemanticAnalyzer.Type.INT && number.equals(java.math.BigInteger.valueOf(Integer.MAX_VALUE).add(java.math.BigInteger.ONE)))
+                    return new Hir.ConstExpr(line,t,u,Integer.MIN_VALUE);
+                if (u.type==SemanticAnalyzer.Type.LONG && number.equals(java.math.BigInteger.valueOf(Long.MAX_VALUE).add(java.math.BigInteger.ONE)))
+                    return new Hir.ConstExpr(line,t,u,Long.MIN_VALUE);
+            }
             return new Hir.UnaryExpr(line, t, u, u.operator, lowerExpr(u.value));
         }
         if (expr instanceof Ast.Binary b) {
+            if(b.libraryOperator!=null)return lowerExpr(b.libraryOperator);
             return new Hir.BinaryExpr(line, t, b, b.operator, lowerExpr(b.left), lowerExpr(b.right));
         }
         if (expr instanceof Ast.Call c) {
@@ -461,6 +470,7 @@ public final class HirBuilder {
             return new Hir.CallExpr(line, t, c, c.name, args, c.target, c.invocation);
         }
         if (expr instanceof Ast.MethodCall mc) {
+            if(mc.primitiveIndex!=null)return lowerExpr(mc.primitiveIndex);
             boolean isStatic = (mc.target != null && mc.target.staticMember) || (mc.javaMethod != null && mc.javaMethod.isStatic());
             Hir.Expr recv = isStatic ? null : lowerExpr(mc.object);
             List<Hir.Expr> args = mc.arguments.stream().map(a -> lowerExpr(a.value())).toList();

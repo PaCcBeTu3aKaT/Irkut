@@ -25,7 +25,7 @@ import java.util.HexFormat;
 import java.util.Map;
 
 public final class Compiler {
-    public static final String VERSION = "2.0.0";
+    public static final String VERSION = иркут.рантайм.IrkutMetadata.CURRENT_COMPILER_VERSION;
 
     public enum IrDumpMode { NONE, HIR, MIR, LIR }
 
@@ -100,7 +100,8 @@ public final class Compiler {
         java.util.List<Path> files;
         try (var stream = Files.walk(sourceRoot)) {
             files = stream.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".irk")
-                && !p.toString().contains("/build/") && !p.toString().contains("/tests/"))
+                && !java.util.stream.StreamSupport.stream(sourceRoot.relativize(p).spliterator(), false)
+                    .anyMatch(part -> part.toString().equals("build") || part.toString().equals("tests")))
                 .sorted().toList();
         }
         if (files.isEmpty()) throw new IllegalArgumentException("Не найдены исходники .irk в каталоге " + sourceRoot);
@@ -179,7 +180,7 @@ public final class Compiler {
         if (source.startsWith(normalizedRoot)) relative = normalizedRoot.relativize(source).toString();
         else relative = source.getFileName().toString();
         String hash = sha256(relative.replace('\\', '/')).substring(0, 12);
-        String packageName = program.module().isEmpty() ? "irkut/script/" + hash : program.module().replace('.', '/');
+        String packageName = program.module().isEmpty() ? "irkut/script/" + (Character.isJavaIdentifierStart(hash.charAt(0)) ? hash : "_" + hash) : program.module().replace('.', '/');
         String internal = packageName + (library ? "/$IrkutModule$" : "/$IrkutEntry$") + hash;
         java.util.Map<String, String> classNames = new java.util.LinkedHashMap<>();
         for (SemanticAnalyzer.ClassSymbol cls : result.classes()) {
@@ -202,9 +203,43 @@ public final class Compiler {
 
         // Unified 3-level SSA ИРК-IR (HIR -> MIR -> IrVerifier -> JVM-LIR)
         Hir.Module hirModule = new HirBuilder().build(program, result, source.getFileName().toString(), internal, library, classNames);
-        Mir.Module mirModule = new MirBuilder(new irkut.interop.JavaInterop(externalLoader, enabled("strict-metadata")), enabled("debug-scopes"), enabled("switch-opt")).build(hirModule);
+        Mir.Module mirModule = new MirBuilder(new irkut.interop.JavaInterop(externalLoader, enabled("strict-metadata")), enabled("debug-scopes"), enabled("switch-opt"), optimize && enabled("mir-primitive-lists"), optimize && enabled("mir-primitive-hashes")).build(hirModule);
+        irkut.ir.irkir.RegionAnalysis.verify(mirModule,source,hirModule,new irkut.interop.JavaInterop(externalLoader, enabled("strict-metadata")));
+        irkut.ir.irkir.LayoutAnalysis.apply(mirModule);
+        var genericInstantiations = dumpMode == IrDumpMode.MIR ? irkut.ir.irkir.GenericInstantiations.collect(mirModule) : java.util.Map.<String,Integer>of();
+        java.util.Map<String,irkut.ir.irkir.GenericClassStorage.Plan> genericStorage = java.util.Map.of();
+        java.util.Map<String,irkut.ir.irkir.MultiGenericClassStorage.Plan> multiStorage = java.util.Map.of();
+        java.util.Map<String,irkut.ir.irkir.NominalGenericStorage.Plan> nominalStorage = java.util.Map.of();
         if (optimize) {
-            MirOptimizer.optimize(mirModule, executionProfile, features);
+            if (enabled("mir-generic-mutable-sra")) irkut.ir.irkir.GenericClassScalarization.runMutable(mirModule, hirModule, enabled("mir-generic-mutable-cfg"), enabled("mir-generic-mutable-liveness"), enabled("mir-generic-mutable-ipa"));
+            if (enabled("mir-generic-classes")) irkut.ir.irkir.GenericClassScalarization.run(mirModule, hirModule, enabled("mir-aggregate-ipa"));
+            if (enabled("mir-generic-nested-sra") && !enabled("debug-scopes")) {
+                var rewritten = irkut.ir.irkir.GenericClassScalarization.runNested(mirModule, hirModule, enabled("mir-generic-nested-mutable"), enabled("mir-generic-nominal-sra"));
+                if (enabled("mir-generic-nested-mutable")) irkut.ir.irkir.GenericClassScalarization.runMutable(mirModule, hirModule, enabled("mir-generic-mutable-cfg"), enabled("mir-generic-mutable-liveness"), enabled("mir-generic-mutable-ipa"), rewritten);
+            }
+            if (enabled("mir-project-rta-inline") && !enabled("debug-scopes")) mirModule=irkut.ir.irkir.ProjectRta.inlineGuards(mirModule,hirModule);
+            if (enabled("mir-exact-inline")) irkut.ir.irkir.ExactReceiverInlining.run(mirModule, hirModule, enabled("mir-exact-hierarchy"), enabled("mir-project-ipa"));
+            if (enabled("mir-tail-recursion") && enabled("mir-extended-tail") && enabled("mir-mutual-tail")) mirModule=irkut.ir.irkir.MutualTailRecursion.run(mirModule,hirModule,enabled("mir-mutual-tail-members"),enabled("mir-tail-defaults"),enabled("mir-mutual-tail-effects"),enabled("mir-shared-tail-dispatch"),enabled("mir-tail-computed-defaults"),enabled("mir-mutual-tail-memory"),enabled("mir-tail-rich-defaults"),enabled("mir-tail-generic-owners"),enabled("mir-tail-large-groups"),enabled("mir-tail-cfg-defaults"),enabled("mir-tail-nullable-bank"),enabled("mir-tail-debug-bindings"),enabled("mir-tail-reference-defaults"),enabled("mir-tail-protected-body") && enabled("mir-mutual-tail-protected"),enabled("mir-mutual-tail-local-calls"),enabled("mir-tail-transitive-calls"),enabled("mir-tail-reference-calls"),enabled("mir-tail-array-write-calls") && enabled("mir-mutual-tail-memory") && enabled("mir-mutual-tail-effects"),enabled("mir-tail-generic-alpha"),enabled("mir-tail-dispatch-cost"),enabled("jvm-slot-coalescing"));
+            if (enabled("mir-tail-recursion")) mirModule=irkut.ir.irkir.TailRecursion.run(mirModule,hirModule,enabled("mir-extended-tail"),enabled("mir-tail-defaults"),enabled("mir-tail-computed-defaults"),enabled("mir-tail-rich-defaults"),enabled("mir-tail-generic-owners"),enabled("mir-tail-cfg-defaults"),enabled("mir-tail-protected-body"),enabled("mir-tail-reference-defaults"),enabled("mir-mutual-tail-local-calls"),enabled("mir-tail-transitive-calls"),enabled("mir-tail-reference-calls"),enabled("mir-tail-array-write-calls") && enabled("mir-mutual-tail-memory") && enabled("mir-mutual-tail-effects"));
+            irkut.ir.irkir.TailContract.verify(program,mirModule,source);
+            mirModule=irkut.ir.irkir.InlineContract.apply(program,mirModule,source,enabled("mir-cfg-inline"));
+            if (enabled("mir-cfg-inline")) mirModule=irkut.ir.irkir.ScalarCfgInlining.run(mirModule,hirModule,enabled("mir-exact-inline"),enabled("mir-exact-hierarchy"),enabled("mir-cfg-inline-cost"));
+            if (enabled("mir-scalar-closures") && !enabled("debug-scopes")) mirModule=irkut.ir.irkir.LocalScalarClosures.run(mirModule, enabled("mir-higher-order-closures"),enabled("mir-higher-order-cfg"),enabled("mir-cfg-inline-cost"),enabled("mir-higher-order-memory"),enabled("mir-higher-order-writes"));
+            mirModule=MirOptimizer.optimize(mirModule, executionProfile, features);
+            if (enabled("mir-array-map-reduce-fusion") && !enabled("debug-scopes")) mirModule=irkut.ir.irkir.ArrayMapReduceFusion.run(mirModule, executionProfile);
+            if (enabled("mir-total-calls")) irkut.ir.irkir.TotalCalls.run(mirModule, enabled("mir-value-numbering"), enabled("mir-licm"), executionProfile);
+            if (enabled("mir-readonly-calls") && enabled("mir-value-numbering")) irkut.ir.irkir.ReadOnlyCalls.run(mirModule, executionProfile);
+            if (enabled("mir-generic-nominal-functions") && enabled("mir-generic-specialization") && !enabled("debug-scopes")) mirModule=irkut.ir.irkir.GenericSpecialization.runNominal(mirModule, hirModule, executionProfile);
+            if (enabled("mir-generic-storage")) genericStorage = irkut.ir.irkir.GenericClassStorage.run(mirModule, hirModule, executionProfile, enabled("mir-generic-storage-compact"), enabled("mir-generic-storage-final"), enabled("mir-generic-storage-cost"), enabled("mir-generic-storage-mutable-initial"));
+            if (enabled("mir-generic-storage") && enabled("mir-generic-storage-multi")) multiStorage = irkut.ir.irkir.MultiGenericClassStorage.run(mirModule, hirModule, executionProfile, enabled("mir-generic-storage-cost"), enabled("mir-generic-storage-poly"), enabled("mir-generic-storage-extended"));
+            if (enabled("mir-generic-nominal-storage") && !enabled("debug-scopes")) {
+                var occupied = new java.util.HashSet<>(genericStorage.keySet()); occupied.addAll(multiStorage.keySet());
+                nominalStorage = irkut.ir.irkir.NominalGenericStorage.run(mirModule, hirModule, executionProfile, occupied);
+            }
+        }
+        if (!optimize) {
+            irkut.ir.irkir.TailContract.verify(program,mirModule,source);
+            irkut.ir.irkir.InlineContract.apply(program,mirModule,source,false);
         }
         if ("jvm".equals(executionProfile)) for (var fn : mirModule.functions()) {
             var effects = java.util.EnumSet.noneOf(Mir.Effect.class);
@@ -213,12 +248,22 @@ public final class Compiler {
             fn.summaryEffects = new Mir.EffectMask(effects);
         }
         IrVerifier.verifyOrThrow(mirModule);
-        JvmLir.Module lirModule = new MirToJvmLir().lower(mirModule);
+        var callGraph = enabled("mir-callgraph") ? irkut.ir.irkir.CallGraph.analyze(mirModule, hirModule, executionProfile, optimize && enabled("mir-exact-hierarchy"), enabled("mir-project-ipa")) : null;
+        JvmLir.Module lirModule = new MirToJvmLir(optimize && enabled("jvm-slot-coalescing")).lower(mirModule);
 
         if (dumpMode == IrDumpMode.HIR) {
             System.out.print(IrPrinter.dumpHir(hirModule));
         } else if (dumpMode == IrDumpMode.MIR) {
+            System.out.print(irkut.ir.irkir.GenericInstantiations.dump(genericInstantiations));
+            System.out.print(irkut.ir.irkir.GenericClassStorage.dump(genericStorage));
+            System.out.print(irkut.ir.irkir.MultiGenericClassStorage.dump(multiStorage));
+            System.out.print(irkut.ir.irkir.NominalGenericStorage.dump(nominalStorage));
             System.out.print(IrPrinter.dumpMir(mirModule));
+            if (callGraph != null) {
+                System.out.print(callGraph.dump());
+                if (enabled("mir-project-ipa")) System.out.print(irkut.ir.irkir.ProjectCallGraph.dump(mirModule, hirModule, callGraph, new irkut.interop.JavaInterop(externalLoader)));
+                if (enabled("mir-project-rta")) System.out.print(irkut.ir.irkir.ProjectRta.dump(mirModule, hirModule));
+            }
         } else if (dumpMode == IrDumpMode.LIR) {
             System.out.print(IrPrinter.dumpLir(lirModule));
         }
@@ -228,6 +273,8 @@ public final class Compiler {
             bytes = generate ? new JvmBackend()
                 .loader(externalLoader)
                     .condyConstants(enabled("condy-constants"))
+                    .primitiveLists(optimize && enabled("mir-primitive-lists"))
+                    .primitiveHashes(optimize && enabled("mir-primitive-hashes"))
                 .lir(lirModule)
                 .hierarchy(hirModule)
                 .annotations(new irkut.backend.AnnotationCompiler(externalLoader))
@@ -241,14 +288,14 @@ public final class Compiler {
         if (generate) for (SemanticAnalyzer.ClassSymbol cls : result.classes()) {
             String binary = cls.syntax.name;
             String rootBinary = binary.contains("$") ? binary.substring(0, binary.indexOf('$')) : binary;
-            java.util.List<irkut.backend.ClassFile.InnerClassDef> innerDefs = new java.util.ArrayList<>();
+            java.util.List<irkut.backend.JvmClassEmitter.InnerClassDef> innerDefs = new java.util.ArrayList<>();
             java.util.List<String> members = new java.util.ArrayList<>();
             for (SemanticAnalyzer.ClassSymbol candidate : result.classes()) {
                 Ast.Klass inner = candidate.syntax;
                 if (inner.enclosingName == null || !inner.name.startsWith(rootBinary + "$")) continue;
                 int visibility = inner.publicAccess ? 0x0001 : inner.protectedAccess ? 0x0004 : 0x0002;
                 int flags = visibility | 0x0008 | (inner.interfaceType ? 0x0600 : 0);
-                innerDefs.add(new irkut.backend.ClassFile.InnerClassDef(
+                innerDefs.add(new irkut.backend.JvmClassEmitter.InnerClassDef(
                     classNames.get(inner.name), classNames.get(inner.enclosingName),
                     inner.name.substring(inner.name.lastIndexOf('$') + 1), flags));
                 members.add(classNames.get(inner.name));
@@ -259,12 +306,17 @@ public final class Compiler {
                 extras.put(classNames.get(binary), new JvmBackend()
                     .loader(externalLoader)
                     .condyConstants(enabled("condy-constants"))
+                    .primitiveLists(optimize && enabled("mir-primitive-lists"))
+                    .primitiveHashes(optimize && enabled("mir-primitive-hashes"))
                     .lir(lirModule)
                     .hierarchy(hirModule)
                     .annotations(new irkut.backend.AnnotationCompiler(externalLoader))
                     .classNames(classNames)
                     .interfaceNames(interfaceNames)
                         .nestMetadata(innerDefs, host, nestedMembers)
+                    .genericStorage(genericStorage.get(binary))
+                    .multiStorage(multiStorage.get(binary))
+                    .nominalStorage(nominalStorage.get(binary))
                     .generateClass(cls, classNames.get(binary), source.getFileName().toString()));
             } catch (IllegalStateException exception) {
                 throw bytecodeDiagnostic(exception, source);
@@ -276,7 +328,7 @@ public final class Compiler {
             "ir_pipeline", "HIR->MIR->JVM-LIR",
             "library", Boolean.toString(library),
             "execution_profile", executionProfile,
-            "enabled_features", java.util.Arrays.stream(irkut.project.ProjectConfig.FeatureFlag.values()).filter(f -> f.supportedInBlock1() && enabled(f.id()) && (optimize || !f.id().equals("mir-scalar-nullable"))).map(f -> f.id()).collect(java.util.stream.Collectors.joining(","))
+            "enabled_features", java.util.Arrays.stream(irkut.project.ProjectConfig.FeatureFlag.values()).filter(f -> f.supportedInBlock1() && enabled(f.id()) && (optimize || !java.util.Set.of("mir-scalar-nullable", "mir-generic-specialization", "mir-primitive-lists", "mir-primitive-hashes", "mir-generic-classes", "mir-generic-nested-sra", "mir-generic-nested-mutable", "mir-generic-storage", "mir-generic-storage-compact", "mir-generic-storage-final", "mir-generic-storage-cost", "mir-generic-storage-multi", "mir-generic-storage-poly", "mir-generic-storage-extended", "mir-generic-mutable-sra", "mir-generic-mutable-cfg", "mir-generic-mutable-liveness", "mir-generic-mutable-ipa", "mir-generic-storage-mutable-initial", "mir-aggregate-ipa", "mir-exact-inline", "mir-exact-hierarchy", "mir-total-calls", "mir-readonly-calls", "mir-tail-recursion", "mir-extended-tail", "mir-mutual-tail", "mir-mutual-tail-members", "mir-mutual-tail-effects", "mir-tail-defaults", "mir-shared-tail-dispatch", "mir-tail-computed-defaults", "mir-tail-rich-defaults", "mir-tail-cfg-defaults", "mir-tail-nullable-bank", "mir-tail-debug-bindings", "mir-tail-reference-defaults", "mir-tail-protected-body", "mir-mutual-tail-protected", "mir-mutual-tail-local-calls", "mir-tail-transitive-calls", "mir-tail-reference-calls", "mir-tail-array-write-calls", "mir-tail-generic-alpha", "mir-tail-dispatch-cost", "mir-tail-generic-owners", "mir-tail-large-groups", "mir-mutual-tail-memory", "mir-cfg-inline", "mir-value-numbering", "mir-integer-ranges", "mir-licm", "mir-strength-reduction", "mir-bce", "mir-cfg-cleanup", "mir-check-reuse", "mir-local-memory", "mir-array-scalarization", "mir-array-memory-flow", "mir-array-aliases", "mir-memory-joins", "mir-memory-licm", "mir-slice-kind-reuse", "mir-array-dse", "mir-post-dse-sra", "mir-counted-loops", "mir-array-index-domains", "jvm-slot-coalescing", "mir-dead-control").contains(f.id()))).map(f -> f.id()).collect(java.util.stream.Collectors.joining(","))
         );
         return new Compiled(internal.replace('/', '.'), internal, bytes, program, result, extras,
             Map.of(), Map.of(), buildMeta, hirModule, mirModule, lirModule);
@@ -293,48 +345,12 @@ public final class Compiler {
 
     public Path write(Compiled compiled, Path output) throws IOException {
         Path path = output.toAbsolutePath().resolve(compiled.internalName() + ".class");
-        Files.createDirectories(path.getParent());
-        Files.write(path, compiled.classBytes());
+        RuntimeBundle.publish(path, compiled.classBytes());
         for (java.util.Map.Entry<String, byte[]> extra : compiled.extraClasses().entrySet()) {
             Path objectPath = output.toAbsolutePath().resolve(extra.getKey() + ".class");
-            Files.createDirectories(objectPath.getParent());
-            Files.write(objectPath, extra.getValue());
+            RuntimeBundle.publish(objectPath, extra.getValue());
         }
-        for (String resource : java.util.List.of(
-                "иркут/коллекции/Список.class",
-                "иркут/коллекции/СтруктурноеРавенство.class",
-                "иркут/коллекции/Словарь.class",
-                "иркут/коллекции/Множество.class",
-                "иркут/коллекции/Массив.class",
-                "иркут/коллекции/Массив$1.class",
-                "иркут/числа/Преобразования.class",
-                "иркут/математика/Математика.class",
-                "иркут/математика/Случайный.class",
-                "иркут/файлы/Файлы.class",
-                "иркут/файлы/Чтение.class",
-                "иркут/файлы/Запись.class",
-                "иркут/текст/Текст.class",
-                "иркут/основа/Проверки.class",
-                "иркут/основа/Аргументы.class",
-                "иркут/время/Длительность.class",
-                "иркут/время/ДатаВремя.class",
-                "иркут/консоль/Консоль.class",
-                "иркут/рантайм/IrkutMetadata.class",
-                "иркут/рантайм/EnumSwitch.class",
-                "иркут/рантайм/EnumSwitch$1.class",
-                "иркут/ошибки/ОшибкаПустогоЗначения.class",
-                "иркут/ошибки/ОшибкаГраниц.class",
-                "иркут/ошибки/НетТакогоКлюча.class",
-                "иркут/ошибки/АрифметическаяОшибка.class",
-                "иркут/ошибки/ОшибкаФормата.class",
-                "иркут/ошибки/ОшибкаВводаВывода.class")) {
-            try (var input = Compiler.class.getClassLoader().getResourceAsStream(resource)) {
-                if (input == null) throw new IOException("В дистрибутиве отсутствует стандартная библиотека: " + resource);
-                Path target = output.toAbsolutePath().resolve(resource);
-                Files.createDirectories(target.getParent());
-                Files.write(target, input.readAllBytes());
-            }
-        }
+        RuntimeBundle.exportTo(output);
         return path;
     }
 

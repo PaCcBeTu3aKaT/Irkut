@@ -10,4 +10,6 @@ public final class Случайный {
         if(нижняя>верхняя)throw new IllegalArgumentException("Нижняя граница превышает верхнюю");
         return (int)generator.nextLong((long)нижняя,(long)верхняя+1L);
     }
+
+    public int randInt(int нижняя, int верхняя){return целое_от_до(нижняя,верхняя);}
 }

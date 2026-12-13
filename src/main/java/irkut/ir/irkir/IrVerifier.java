@@ -175,6 +175,7 @@ public final class IrVerifier {
             List<Mir.Value> ops = new ArrayList<>();
             ops.add(ci.receiver()); ops.addAll(ci.arguments()); return ops;
         }
+        if (instr instanceof Mir.NativeCallInstr nc) return nc.arguments();
         if (instr instanceof Mir.CallInstr ci) {
             List<Mir.Value> ops = new ArrayList<>();
             if (ci.receiver() != null) ops.add(ci.receiver());

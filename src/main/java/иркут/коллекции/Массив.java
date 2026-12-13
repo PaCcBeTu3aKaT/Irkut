@@ -199,4 +199,69 @@ public final class Массив<T> implements Iterable<T> {
     }
     @Override public boolean equals(Object other) {return СтруктурноеРавенство.равны(this,other);}
     @Override public int hashCode() {return СтруктурноеРавенство.хеш(this);}
+
+    public int получить_целое32$irk$bounded(int index) {
+        return kind==1 ? ((int[])storage)[index] : ((Integer)((Object[])storage)[index]).intValue();
+    }
+    public long получить_целое64$irk$bounded(int index) {
+        return kind==2 ? ((long[])storage)[index] : ((Long)((Object[])storage)[index]).longValue();
+    }
+    public double получить_дробное64$irk$bounded(int index) {
+        return kind==3 ? ((double[])storage)[index] : ((Double)((Object[])storage)[index]).doubleValue();
+    }
+    public float получить_дробное32$irk$bounded(int index) {
+        return kind==5 ? ((float[])storage)[index] : ((Float)((Object[])storage)[index]).floatValue();
+    }
+    public boolean получить_логическое$irk$bounded(int index) {
+        return kind==4 ? ((boolean[])storage)[index] : ((Boolean)((Object[])storage)[index]).booleanValue();
+    }
+    public byte получить_байт$irk$bounded(int index) {
+        return kind==6 ? ((byte[])storage)[index] : ((Number)((Object[])storage)[index]).byteValue();
+    }
+    public short получить_целое16$irk$bounded(int index) {
+        return kind==7 ? ((short[])storage)[index] : ((Number)((Object[])storage)[index]).shortValue();
+    }
+    public char получить_символ$irk$bounded(int index) {
+        return kind==8 ? ((char[])storage)[index] : ((Character)((Object[])storage)[index]).charValue();
+    }
+    public void установить_целое32$irk$bounded(int index,int value) {
+        if(kind==1) ((int[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_целое64$irk$bounded(int index,long value) {
+        if(kind==2) ((long[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_дробное64$irk$bounded(int index,double value) {
+        if(kind==3) ((double[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_дробное32$irk$bounded(int index,float value) {
+        if(kind==5) ((float[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_логическое$irk$bounded(int index,boolean value) {
+        if(kind==4) ((boolean[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_байт$irk$bounded(int index,byte value) {
+        if(kind==6) ((byte[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_целое16$irk$bounded(int index,short value) {
+        if(kind==7) ((short[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
+    public void установить_символ$irk$bounded(int index,char value) {
+        if(kind==8) ((char[])storage)[index]=value;
+        else if(kind==0) ((Object[])storage)[index]=value;
+        else throw new IllegalStateException("Неверный тип массива");
+    }
 }

@@ -41,6 +41,89 @@ public record ProjectConfig(Path root, String name, String version, String kind,
     public enum FeatureFlag {
         STRICT_METADATA("strict-metadata", true),
         MIR_SCALAR_NULLABLE("mir-scalar-nullable", true),
+        MIR_GENERIC_SPECIALIZATION("mir-generic-specialization", true),
+        MIR_GENERIC_CLASSES("mir-generic-classes", true),
+        MIR_GENERIC_NOMINAL_SRA("mir-generic-nominal-sra", true),
+        MIR_GENERIC_NOMINAL_STORAGE("mir-generic-nominal-storage", true),
+        MIR_GENERIC_NOMINAL_FUNCTIONS("mir-generic-nominal-functions", true),
+        MIR_GENERIC_NESTED_SRA("mir-generic-nested-sra", true),
+        MIR_GENERIC_NESTED_MUTABLE("mir-generic-nested-mutable", true),
+        MIR_GENERIC_STORAGE("mir-generic-storage", true),
+        MIR_GENERIC_STORAGE_COMPACT("mir-generic-storage-compact", true),
+        MIR_GENERIC_STORAGE_FINAL("mir-generic-storage-final", true),
+        MIR_GENERIC_STORAGE_COST("mir-generic-storage-cost", true),
+        MIR_GENERIC_STORAGE_MULTI("mir-generic-storage-multi", true),
+        MIR_GENERIC_STORAGE_EXTENDED("mir-generic-storage-extended", true),
+        MIR_GENERIC_STORAGE_POLY("mir-generic-storage-poly", true),
+        MIR_GENERIC_MUTABLE_SRA("mir-generic-mutable-sra", true),
+        MIR_GENERIC_MUTABLE_CFG("mir-generic-mutable-cfg", true),
+        MIR_GENERIC_MUTABLE_IPA("mir-generic-mutable-ipa", true),
+        MIR_GENERIC_MUTABLE_LIVENESS("mir-generic-mutable-liveness", true),
+        MIR_GENERIC_STORAGE_MUTABLE_INITIAL("mir-generic-storage-mutable-initial", true),
+        MIR_AGGREGATE_IPA("mir-aggregate-ipa", true),
+        MIR_EXACT_INLINE("mir-exact-inline", true),
+        MIR_EXACT_HIERARCHY("mir-exact-hierarchy", true),
+        MIR_PROJECT_IPA("mir-project-ipa", true),
+        MIR_PROJECT_RTA("mir-project-rta", true),
+        MIR_PROJECT_RTA_INLINE("mir-project-rta-inline", true),
+        MIR_TOTAL_CALLS("mir-total-calls", true),
+        MIR_READONLY_CALLS("mir-readonly-calls", true),
+        MIR_MUTUAL_TAIL_MEMORY("mir-mutual-tail-memory", true),
+        MIR_SHARED_TAIL_DISPATCH("mir-shared-tail-dispatch", true),
+        MIR_TAIL_COMPUTED_DEFAULTS("mir-tail-computed-defaults", true),
+        MIR_TAIL_RICH_DEFAULTS("mir-tail-rich-defaults", true),
+        MIR_TAIL_CFG_DEFAULTS("mir-tail-cfg-defaults", true),
+        MIR_TAIL_NULLABLE_BANK("mir-tail-nullable-bank", true),
+        MIR_TAIL_DEBUG_BINDINGS("mir-tail-debug-bindings", true),
+        MIR_TAIL_REFERENCE_DEFAULTS("mir-tail-reference-defaults", true),
+        MIR_TAIL_PROTECTED_BODY("mir-tail-protected-body", true),
+        MIR_MUTUAL_TAIL_PROTECTED("mir-mutual-tail-protected", true),
+        MIR_MUTUAL_TAIL_LOCAL_CALLS("mir-mutual-tail-local-calls", true),
+        MIR_TAIL_TRANSITIVE_CALLS("mir-tail-transitive-calls", true),
+        MIR_TAIL_REFERENCE_CALLS("mir-tail-reference-calls", true),
+        MIR_TAIL_ARRAY_WRITE_CALLS("mir-tail-array-write-calls", true),
+        MIR_TAIL_GENERIC_ALPHA("mir-tail-generic-alpha", true),
+        MIR_TAIL_DISPATCH_COST("mir-tail-dispatch-cost", true),
+        MIR_TAIL_GENERIC_OWNERS("mir-tail-generic-owners", true),
+        MIR_TAIL_LARGE_GROUPS("mir-tail-large-groups", true),
+        MIR_MUTUAL_TAIL_EFFECTS("mir-mutual-tail-effects", true),
+        MIR_MUTUAL_TAIL_MEMBERS("mir-mutual-tail-members", true),
+        MIR_TAIL_DEFAULTS("mir-tail-defaults", true),
+        MIR_MUTUAL_TAIL("mir-mutual-tail", true),
+        MIR_EXTENDED_TAIL("mir-extended-tail", true),
+        MIR_TAIL_RECURSION("mir-tail-recursion", true),
+        MIR_CFG_INLINE("mir-cfg-inline", true),
+        MIR_CFG_INLINE_COST("mir-cfg-inline-cost", true),
+        MIR_SCALAR_CLOSURES("mir-scalar-closures", true),
+        MIR_HIGHER_ORDER_CLOSURES("mir-higher-order-closures", true),
+        MIR_HIGHER_ORDER_CFG("mir-higher-order-cfg", true),
+        MIR_HIGHER_ORDER_MEMORY("mir-higher-order-memory", true),
+        MIR_HIGHER_ORDER_WRITES("mir-higher-order-writes", true),
+        MIR_GENERIC_COMPOSITION("mir-generic-composition", true),
+        MIR_ARRAY_MAP_REDUCE_FUSION("mir-array-map-reduce-fusion", true),
+        MIR_VALUE_NUMBERING("mir-value-numbering", true),
+        MIR_INTEGER_RANGES("mir-integer-ranges", true),
+        MIR_LICM("mir-licm", true),
+        MIR_STRENGTH_REDUCTION("mir-strength-reduction", true),
+        MIR_BCE("mir-bce", true),
+        MIR_CFG_CLEANUP("mir-cfg-cleanup", true),
+        MIR_CHECK_REUSE("mir-check-reuse", true),
+        MIR_LOCAL_MEMORY("mir-local-memory", true),
+        MIR_ARRAY_SCALARIZATION("mir-array-scalarization", true),
+        MIR_ARRAY_MEMORY_FLOW("mir-array-memory-flow", true),
+        MIR_ARRAY_ALIASES("mir-array-aliases", true),
+        MIR_MEMORY_JOINS("mir-memory-joins", true),
+        MIR_MEMORY_LICM("mir-memory-licm", true),
+        MIR_ARRAY_INDEX_DOMAINS("mir-array-index-domains", true),
+        MIR_ARRAY_DSE("mir-array-dse", true),
+        MIR_POST_DSE_SRA("mir-post-dse-sra", true),
+        MIR_COUNTED_LOOPS("mir-counted-loops", true),
+        MIR_SLICE_KIND_REUSE("mir-slice-kind-reuse", true),
+        JVM_SLOT_COALESCING("jvm-slot-coalescing", true),
+        MIR_DEAD_CONTROL("mir-dead-control", true),
+        MIR_CALLGRAPH("mir-callgraph", true),
+        MIR_PRIMITIVE_LISTS("mir-primitive-lists", true),
+        MIR_PRIMITIVE_HASHES("mir-primitive-hashes", true),
         SWITCH_OPT("switch-opt", true),
         CONDY_CONSTANTS("condy-constants", true),
         DEBUG_SCOPES("debug-scopes", true),
@@ -87,8 +170,27 @@ public record ProjectConfig(Path root, String name, String version, String kind,
     public static String featureKey(String raw) { return raw.startsWith("no-") ? raw.substring(3) : raw; }
     public static boolean featureEnabled(String profile, List<String> features, String id) {
         if (features.contains("no-" + id)) return false;
+        if ((id.equals("mir-generic-mutable-cfg") || id.equals("mir-generic-mutable-ipa"))
+                && !featureEnabled(profile, features, "mir-generic-mutable-sra")) return false;
+        if (id.equals("mir-generic-mutable-liveness")
+                && !featureEnabled(profile, features, "mir-generic-mutable-cfg")) return false;
+        if (id.equals("mir-cfg-inline-cost") && !featureEnabled(profile, features, "mir-cfg-inline")) return false;
+        if (id.equals("mir-readonly-calls") && !featureEnabled(profile, features, "mir-value-numbering")) return false;
+        if (id.equals("mir-exact-hierarchy") && !featureEnabled(profile, features, "mir-exact-inline")) return false;
+        if (id.equals("mir-higher-order-closures") && !featureEnabled(profile, features, "mir-scalar-closures")) return false;
+        if (id.equals("mir-higher-order-cfg") && !featureEnabled(profile, features, "mir-higher-order-closures")) return false;
+        if (id.equals("mir-higher-order-memory") && !featureEnabled(profile, features, "mir-higher-order-cfg")) return false;
+        if (id.equals("mir-higher-order-writes") && !featureEnabled(profile, features, "mir-higher-order-memory")) return false;
+        if (id.equals("mir-generic-nested-sra") && !featureEnabled(profile, features, "mir-generic-classes")) return false;
+        if (id.equals("mir-generic-nominal-sra") && !featureEnabled(profile, features, "mir-generic-nested-sra")) return false;
+        if (id.equals("mir-generic-nested-mutable") && (!featureEnabled(profile, features, "mir-generic-nested-sra") || !featureEnabled(profile, features, "mir-generic-mutable-sra"))) return false;
+        if (id.equals("mir-project-rta-inline") && (!featureEnabled(profile, features, "mir-project-rta") || !featureEnabled(profile, features, "mir-exact-hierarchy"))) return false;
+        if (id.equals("mir-project-rta") && !featureEnabled(profile, features, "mir-project-ipa")) return false;
         if (features.contains(id)) return true;
-        return !id.equals("strict-metadata") && !(id.equals("debug-scopes") && profile.equals("performance"));
+        if (id.equals("mir-generic-mutable-sra") || id.equals("mir-generic-mutable-cfg")
+                || id.equals("mir-generic-mutable-liveness") || id.equals("mir-generic-mutable-ipa"))
+            return "performance".equals(profile);
+        return !id.equals("mir-project-rta-inline") && !id.equals("mir-project-rta") && !id.equals("mir-project-ipa") && !id.equals("mir-generic-nominal-functions") && !id.equals("mir-generic-nominal-storage") && !id.equals("mir-generic-nominal-sra") && !id.equals("mir-generic-nested-mutable") && !id.equals("mir-generic-nested-sra") && !id.equals("mir-generic-storage-extended") && !id.equals("mir-generic-composition") && !id.equals("mir-array-map-reduce-fusion") && !id.equals("mir-higher-order-writes") && !id.equals("mir-higher-order-memory") && !id.equals("mir-higher-order-cfg") && !id.equals("mir-higher-order-closures") && !id.equals("mir-scalar-closures") && !id.equals("mir-cfg-inline-cost") && !id.equals("mir-readonly-calls") && !id.equals("mir-total-calls") && !id.equals("mir-exact-hierarchy") && !id.equals("strict-metadata") && !id.equals("mir-generic-storage") && !id.equals("mir-generic-storage-compact") && !id.equals("mir-generic-storage-final") && !id.equals("mir-generic-storage-cost") && !id.equals("mir-generic-storage-multi") && !id.equals("mir-generic-storage-poly") && !id.equals("mir-generic-storage-mutable-initial") && !(id.equals("debug-scopes") && profile.equals("performance"));
     }
 
     public ProjectConfig(Path root, String name, String version, String kind,

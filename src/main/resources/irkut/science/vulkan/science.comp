@@ -1,0 +1,43 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x = 64) in;
+layout(set=0, binding=0, std430) buffer Data { double v[]; } data;
+layout(push_constant, std430) uniform Params {
+    int count;
+    int rows;
+    int inner;
+    int cols;
+    int bOffset;
+    int outOffset;
+    int mode;
+    int pad;
+    double alpha;
+} p;
+void main() {
+    uint u = gl_GlobalInvocationID.x;
+    if (u >= uint(p.count)) return;
+    int i = int(u);
+    precise double s = 0.0;
+    if (p.mode == 0) {
+        int row = i / p.cols;
+        int col = i % p.cols;
+        for (int k = 0; k < p.inner; ++k)
+            s += data.v[row*p.inner+k] * data.v[p.bOffset+k*p.cols+col];
+    } else if (p.mode == 1) {
+        s = p.alpha * data.v[i];
+    } else if (p.mode == 2) {
+        s = data.v[i] + p.alpha * data.v[p.bOffset+i];
+    } else if (p.mode == 3) {
+        for (int d = 0; d < p.rows; ++d) {
+            int m = p.bOffset+3*d;
+            int dim = int(data.v[m]);
+            int stride = int(data.v[m+1]);
+            if (dim == 1) continue;
+            int c = (i / stride) % dim;
+            int next = i + (c == dim-1 ? 1-dim : 1)*stride;
+            int prev = i + (c == 0 ? dim-1 : -1)*stride;
+            s += ((data.v[next]-data.v[i])+(data.v[prev]-data.v[i])) * data.v[m+2];
+        }
+    }
+    data.v[p.outOffset+i] = s;
+}

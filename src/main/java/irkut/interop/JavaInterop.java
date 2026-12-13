@@ -311,8 +311,13 @@ public final class JavaInterop {
         String nullability,
         String properties,
         String defaultParameters,
-        String layout
+        String layout,
+        String regions,
+        String regionMasks
     ) {
+        public IrkutClassMeta(int schemaVersion,String compilerVersion,String module,boolean moduleInternal,String nullability,String properties,String defaultParameters,String layout,String regions) {
+            this(schemaVersion,compilerVersion,module,moduleInternal,nullability,properties,defaultParameters,layout,regions,"");
+        }
         public IrkutClassMeta(
             String compilerVersion,
             String module,
@@ -322,7 +327,7 @@ public final class JavaInterop {
             String defaultParameters,
             String layout
         ) {
-            this(1, compilerVersion, module, moduleInternal, nullability, properties, defaultParameters, layout);
+            this(1, compilerVersion, module, moduleInternal, nullability, properties, defaultParameters, layout, "", "");
         }
     }
 
@@ -598,7 +603,9 @@ public final class JavaInterop {
                             nullability,
                             properties,
                             defaultParameters,
-                            String.valueOf(vals.getOrDefault("layout", "auto"))
+                            String.valueOf(vals.getOrDefault("layout", "auto")),
+                            String.valueOf(vals.getOrDefault("regions", "")),
+                            String.valueOf(vals.getOrDefault("regionMasks", ""))
                         ));
                     }
                 }
@@ -994,6 +1001,7 @@ public final class JavaInterop {
         if (type.equals("иркут.математика.Мат")) type = "иркут.математика.Математика";
         if (type.equals("иркут.время.Длит")) type = "иркут.время.Длительность";
         if (type.equals("иркут.время.Давр")) type = "иркут.время.ДатаВремя";
+        if (type.equals("иркут.память.раскладка")) type = "иркут.память.РаскладкаДанных";
         return type;
     }
 

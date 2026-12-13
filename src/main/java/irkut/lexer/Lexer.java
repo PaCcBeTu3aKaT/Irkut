@@ -125,7 +125,7 @@ public final class Lexer {
             String matched = null;
             for (String operator : new String[]{
                     ">>>=", "!==", "===", ">>>", ">>=", "<<=", "?.", "??", "//", "=>", "->", "::",
-                    "<<", ">>", "<=", ">=", "==", "!=", "..", "+=", "-=", "*=", "/=",
+                    "**", "<<", ">>", "<=", ">=", "==", "!=", "..", "+=", "-=", "*=", "/=",
                     "|=", "&=", "^=", "&&", "||"
             }) {
                 if (source.startsWith(operator, position)) { matched = operator; break; }
@@ -138,7 +138,7 @@ public final class Lexer {
             else if (matched.equals("]") && !delimiters.isEmpty() && delimiters.peek() == '[') delimiters.pop();
             else if (matched.equals("}") && !delimiters.isEmpty() && delimiters.peek() == '{') delimiters.pop();
             emit(Token.Kind.SYMBOL, matched, startByte, startLine, startColumn);
-            afterOperator = "+ - * / // % | & ^ ~ << >> >>> |= &= ^= <<= >>= >>>= = == != < <= > >= && || ?? , . ?. => -> ::".contains(" " + matched + " ");
+            afterOperator = " + - * ** / // % | & ^ ~ << >> >>> |= &= ^= <<= >>= >>>= = == != < <= > >= && || ?? , . ?. => -> ::".contains(" " + matched + " ");
             if(importDirective && matched.equals("*")) afterOperator=false;
         }
         tokens.add(new Token(Token.Kind.EOF, "", bytePosition, bytePosition, line, column, line, column));

@@ -25,7 +25,7 @@ public final class JvmLir {
         LineMark, LabelMark, LoadConst, MoveSlot, CatchStoreOp,
         UnaryOp, BinaryOp,
         GetField, PutField, ArrayGet, ArrayPut,
-        InvokeOp, ConstructorInitOp, ForwardCtorOp, RawStoreOp, EnumEntryOp, EnumValuesOp, NewObjOp, NewArrOp, CastOp, InstanceOfOp,
+        InvokeOp, NativeCallOp, ConstructorInitOp, ForwardCtorOp, RawStoreOp, EnumEntryOp, EnumValuesOp, NewObjOp, NewArrOp, CastOp, InstanceOfOp,
         ConcatOp, LambdaOp, AnonClassOp, ConvertOp, CheckNotNullOp,
         GotoOp, BranchOp, SwitchOp, ReturnOp, ThrowOp {
         int line();
@@ -59,6 +59,7 @@ public final class JvmLir {
                  irkutTarget, invocationPlan, javaMethod, rawCall, null);
         }
     }
+    public record NativeCallOp(int line,int dstSlot,IrType returnType,Ast.NativeSpec spec,List<Integer> argSlots,List<IrType> argTypes) implements LirInstr {}
     public record ForwardCtorOp(int line, int receiverSlot, String owner, List<Integer> argSlots, List<IrType> argTypes,
         SemanticAnalyzer.FunctionSymbol target, JavaInterop.ResolvedConstructor javaConstructor, boolean useDefaults, boolean enumPrefix) implements LirInstr {}
     public record RawStoreOp(int line, int receiverSlot, String owner, String name, IrType storageType, int valueSlot, IrType valueType, boolean isStatic) implements LirInstr {}

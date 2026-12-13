@@ -221,6 +221,8 @@ public final class Main {
             }
             if(config!=null && classpath==null)dependencies.addAll(config.dependencies());
 
+            // Optional adapters are loaded by the same loader as user-supplied dependencies.
+            irkut.RuntimeBundle.addAdapters(dependencies);
             String effectiveModulePath = modulePath != null ? modulePath : (config != null ? config.modulePath() : null);
             String effectiveAddModules = addModules != null ? addModules : (config != null ? config.addModules() : null);
             List<String> effectiveJvmArgs = new ArrayList<>();
@@ -304,10 +306,17 @@ public final class Main {
                         }
                         run.add(mp.toString());
                     }
-                    if (effectiveAddModules != null && !effectiveAddModules.isBlank()) {
-                        run.add("--add-modules");
-                        run.add(effectiveAddModules);
+                    String vectorModule = java.lang.module.ModuleFinder.ofSystem().find("jdk.incubator.vector").isPresent()
+                            ? "jdk.incubator.vector" : "";
+                    String combinedModules = effectiveAddModules == null ? "" : effectiveAddModules.trim();
+                    if (!vectorModule.isEmpty() && ("," + combinedModules.replace(" ", "") + ",").indexOf("," + vectorModule + ",") < 0) {
+                        combinedModules = combinedModules.isEmpty() ? vectorModule : combinedModules + "," + vectorModule;
                     }
+                    if (!combinedModules.isEmpty()) {
+                        run.add("--add-modules");
+                        run.add(combinedModules);
+                    }
+                    irkut.RuntimeBundle.configureVulkan(effectiveJvmArgs);
                     run.addAll(effectiveJvmArgs);
                     run.add("-cp");
                     StringBuilder cp=new StringBuilder(effectiveOutput.toAbsolutePath().normalize().toString());

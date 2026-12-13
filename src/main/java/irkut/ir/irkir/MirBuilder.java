@@ -30,6 +30,7 @@ public final class MirBuilder {
 
     private static final class FuncContext {
         final Map<Symbol, LocalKey> locals = new IdentityHashMap<>();
+        final Map<Ast.Member,Mir.Value> memorySnapshots = new IdentityHashMap<>();
         final Set<Mir.DebugLocal> debugScope = new LinkedHashSet<>();
         final boolean debugEnabled;
         int nextDebugId;
@@ -96,6 +97,8 @@ public final class MirBuilder {
     private final JavaInterop interop;
     private final boolean debugEnabled;
     private final boolean switchEnabled;
+    private final boolean primitiveLists;
+    private final boolean primitiveHashes;
     private final Map<String,List<String>> enumEntries = new LinkedHashMap<>();
 
     public MirBuilder() {
@@ -105,9 +108,17 @@ public final class MirBuilder {
     public MirBuilder(JavaInterop interop) { this(interop, true); }
     public MirBuilder(JavaInterop interop, boolean debugEnabled) { this(interop,debugEnabled,true); }
     public MirBuilder(JavaInterop interop, boolean debugEnabled, boolean switchEnabled) {
+        this(interop, debugEnabled, switchEnabled, false);
+    }
+    public MirBuilder(JavaInterop interop, boolean debugEnabled, boolean switchEnabled, boolean primitiveLists) {
+        this(interop, debugEnabled, switchEnabled, primitiveLists, false);
+    }
+    public MirBuilder(JavaInterop interop, boolean debugEnabled, boolean switchEnabled, boolean primitiveLists, boolean primitiveHashes) {
         this.interop = interop;
         this.debugEnabled = debugEnabled;
         this.switchEnabled = switchEnabled;
+        this.primitiveLists = primitiveLists;
+        this.primitiveHashes = primitiveHashes;
     }
 
     public Mir.Module build(Hir.Module hir) {
@@ -207,7 +218,11 @@ public final class MirBuilder {
             if (capture.mutableCapture) ctx.mutableCaptureVars.put(ctx.local(capture), valueType);
         }
         Mir.Block current = entry;
-        if (fn.expressionBody() != null) {
+        if (fn.symbol()!=null && fn.symbol().syntax.nativeSpec!=null) {
+            Mir.Value res=fn.returnType().kind()==IrType.Kind.VOID?null:ctx.newValue(fn.returnType(),"$native");
+            current.instructions.add(new Mir.NativeCallInstr(fn.sourceLine(),res,fn.symbol().syntax.nativeSpec,paramVals));
+            current.terminator=new Mir.ReturnTerm(fn.sourceLine(),res);
+        } else if (fn.expressionBody() != null) {
             Mir.Value res = lowerExpr(ctx, current, fn.expressionBody());
             current = latestOpenBlock(ctx, current);
             if (current.terminator == null) {
@@ -261,6 +276,7 @@ public final class MirBuilder {
         );
         mirFn.dominatorTree = domTree;
         mirFn.loopTree = loopTree;
+        mirFn.summaryEffects = EffectSummary.summarize(mirFn, "auto");
         return mirFn;
     }
 
@@ -582,6 +598,19 @@ public final class MirBuilder {
         return current;
     }
 
+    private Mir.Value compoundValue(FuncContext ctx, Mir.Block current, int line, String name, String operator, IrType target, Mir.Value old, Mir.Value rhs) {
+        String op = operator.substring(0, operator.length()-1);
+        IrType arithmetic = switch (target.kind()) {
+            case BYTE, SHORT, CHAR -> IrType.INT;
+            default -> target;
+        };
+        Mir.Value result = ctx.newValue(arithmetic, name);
+        if (target.kind() == IrType.Kind.STRING && op.equals("+"))
+            current.instructions.add(new Mir.ConcatInstr(line, result, List.of(old, rhs), true));
+        else current.instructions.add(new Mir.BinaryInstr(line, result, op, old, rhs));
+        return emitConvertIfNeeded(ctx, current, result, target, line);
+    }
+
     private Mir.Block lowerStmt(FuncContext ctx, Mir.Block current, Hir.Stmt stmt) {
         ctx.expressionEnd = current;
         if (stmt instanceof Hir.VarDecl vd) {
@@ -622,63 +651,50 @@ public final class MirBuilder {
             return current;
         }
         if (stmt instanceof Hir.AssignStmt as) {
-            Mir.Value rhs = lowerExpr(ctx, current, as.value());
-            current = latestOpenBlock(ctx, current);
+            boolean compound = !"=".equals(as.operator());
             if (as.field() != null) {
-                Mir.Value recv = null;
-                if (!as.field().staticMember) {
-                    recv = readVar(ctx, current, ctx.receiver, IrType.ofObject(as.field().ownerClass, false), as.line());
+                Mir.Value recv = as.field().staticMember ? null : readVar(ctx, current, ctx.receiver, IrType.ofObject(as.field().ownerClass, false), as.line());
+                IrType fieldType = IrType.fromSemantic(as.field().type, as.field().className);
+                Mir.Value old = null;
+                if (compound) {
+                    old = ctx.newValue(fieldType, as.name());
+                    current.instructions.add(new Mir.FieldLoadInstr(as.line(), old, recv, as.field().ownerClass, as.name(), as.field().staticMember, as.field(), null));
                 }
-                Mir.Value finalVal = rhs;
-                if (!"=".equals(as.operator())) {
-                    String binOp = as.operator().substring(0, as.operator().length() - 1);
-                    Mir.Value oldField = ctx.newValue(IrType.fromSemantic(as.field().type, as.field().className), as.name());
-                    current.instructions.add(new Mir.FieldLoadInstr(as.line(), oldField, recv, as.field().ownerClass, as.name(), as.field().staticMember, as.field(), null));
-                    finalVal = ctx.newValue(oldField.type(), as.name());
-                    current.instructions.add(new Mir.BinaryInstr(as.line(), finalVal, binOp, oldField, rhs));
-                }
+                Mir.Value rhs = lowerExpr(ctx, current, as.value());
+                current = latestOpenBlock(ctx, current);
+                Mir.Value finalVal = compound ? compoundValue(ctx, current, as.line(), as.name(), as.operator(), fieldType, old, rhs) : rhs;
                 current.instructions.add(new Mir.FieldStoreInstr(as.line(), recv, as.field().ownerClass, as.name(), finalVal, as.field().staticMember, as.field(), null));
                 ctx.expressionEnd = current;
                 return current;
             }
             boolean isMutCap = (as.symbol() != null && as.symbol().mutableCapture)
                 || ctx.mutableCaptureVars.containsKey(ctx.local(as.symbol()));
+            IrType targetType = ctx.varTypes.get(ctx.local(as.symbol()));
+            if (targetType == null && as.symbol() != null) targetType = IrType.fromSemantic(as.symbol().type, as.symbol().className);
             if (isMutCap) {
-                IrType elemType = ctx.mutableCaptureVars.getOrDefault(ctx.local(as.symbol()),
-                    as.symbol() != null ? IrType.fromSemantic(as.symbol().type, as.symbol().className) : rhs.type());
+                IrType elemType = ctx.mutableCaptureVars.getOrDefault(ctx.local(as.symbol()), targetType);
                 String cellDesc = mutableCellArrayDescriptor(elemType);
                 Mir.Value cell = readVar(ctx, current, ctx.local(as.symbol()), IrType.ofObject(cellDesc, false), as.line());
                 Mir.Value zero = ctx.newValue(IrType.INT, "$zero");
                 current.instructions.add(new Mir.ConstInstr(as.line(), zero, 0));
-                Mir.Value finalVal = rhs;
-                if (!"=".equals(as.operator())) {
-                    String binOp = as.operator().substring(0, as.operator().length() - 1);
-                    Mir.Value oldVal = ctx.newValue(elemType, as.name());
-                    current.instructions.add(new Mir.ArrayLoadInstr(as.line(), oldVal, cell, zero, null, null));
-                    finalVal = ctx.newValue(elemType, as.name());
-                    current.instructions.add(new Mir.BinaryInstr(as.line(), finalVal, binOp, oldVal, rhs));
+                Mir.Value old = null;
+                if (compound) {
+                    old = ctx.newValue(elemType, as.name());
+                    current.instructions.add(new Mir.ArrayLoadInstr(as.line(), old, cell, zero, null, null));
                 }
+                Mir.Value rhs = lowerExpr(ctx, current, as.value());
+                current = latestOpenBlock(ctx, current);
+                Mir.Value finalVal = compound ? compoundValue(ctx, current, as.line(), as.name(), as.operator(), elemType, old, rhs) : rhs;
                 finalVal = emitConvertIfNeeded(ctx, current, finalVal, elemType, as.line());
                 current.instructions.add(new Mir.ArrayStoreInstr(as.line(), cell, zero, finalVal, null, null));
                 ctx.expressionEnd = current;
                 return current;
             }
-            Mir.Value finalVal = rhs;
-            if (!"=".equals(as.operator())) {
-                String binOp = as.operator().substring(0, as.operator().length() - 1);
-                Mir.Value lhs = readVar(ctx, current, ctx.local(as.symbol()), rhs.type(), as.line());
-                finalVal = ctx.newValue(lhs.type(), as.name());
-                if (lhs.type().kind() == IrType.Kind.STRING && "+".equals(binOp)) {
-                    current.instructions.add(new Mir.ConcatInstr(as.line(), finalVal, List.of(lhs, rhs), true));
-                } else {
-                    current.instructions.add(new Mir.BinaryInstr(as.line(), finalVal, binOp, lhs, rhs));
-                }
-            }
-            IrType targetVarType = ctx.varTypes.get(ctx.local(as.symbol()));
-            if (targetVarType == null && as.symbol() != null) {
-                targetVarType = IrType.fromSemantic(as.symbol().type, as.symbol().className);
-            }
-            finalVal = emitConvertIfNeeded(ctx, current, finalVal, targetVarType, as.line());
+            Mir.Value lhs = compound ? readVar(ctx, current, ctx.local(as.symbol()), targetType, as.line()) : null;
+            Mir.Value rhs = lowerExpr(ctx, current, as.value());
+            current = latestOpenBlock(ctx, current);
+            Mir.Value finalVal = compound ? compoundValue(ctx, current, as.line(), as.name(), as.operator(), lhs.type(), lhs, rhs) : rhs;
+            finalVal = emitConvertIfNeeded(ctx, current, finalVal, targetType, as.line());
             recordDef(ctx, current.id, ctx.local(as.symbol()), finalVal);
             ctx.expressionEnd = current;
             return current;
@@ -696,13 +712,7 @@ public final class MirBuilder {
                     current.instructions.add(new Mir.CallInstr(ma.line(),old,getter.owner(),getter.name(),recv,List.of(),!getter.isStatic(),null,null,getter,null));
                 }
                 Mir.Value val=lowerExpr(ctx,current,ma.value()); current=latestOpenBlock(ctx,current);
-                if(old!=null) {
-                    Mir.Value result=ctx.newValue(propertyType,ma.memberName());
-                    String op=ma.operator().substring(0,ma.operator().length()-1);
-                    if(propertyType.kind()==IrType.Kind.STRING && op.equals("+"))current.instructions.add(new Mir.ConcatInstr(ma.line(),result,List.of(old,val),true));
-                    else current.instructions.add(new Mir.BinaryInstr(ma.line(),result,op,old,val));
-                    val=result;
-                }
+                if(old!=null) val=compoundValue(ctx,current,ma.line(),ma.memberName(),ma.operator(),propertyType,old,val);
                 val=emitConvertIfNeeded(ctx,current,val,propertyType,ma.line());
                 current.instructions.add(new Mir.CallInstr(ma.line(),null,setter.owner(),setter.name(),recv,List.of(val),!setter.isStatic(),null,null,setter,null));
                 ctx.expressionEnd=current; return current;
@@ -711,22 +721,17 @@ public final class MirBuilder {
                 || (syn.member.javaField != null && syn.member.javaField.isStatic());
             Mir.Value recv = isStatic ? null : lowerExpr(ctx, current, ma.object());
             current = latestOpenBlock(ctx, current);
-            Mir.Value val = lowerExpr(ctx, current, ma.value());
-            current = latestOpenBlock(ctx, current);
             String owner = syn.member.javaField != null ? syn.member.javaField.owner()
                 : (syn.member.field != null ? syn.member.field.ownerClass : (recv != null ? recv.type().className() : ""));
-            Mir.Value finalVal = val;
+            IrType fieldType = IrType.fromSemantic(syn.member.type,syn.member.className);
+            Mir.Value oldVal = null;
             if (!"=".equals(ma.operator())) {
-                String binOp = ma.operator().substring(0, ma.operator().length() - 1);
-                Mir.Value oldVal = ctx.newValue(val.type(), ma.memberName());
+                oldVal = ctx.newValue(fieldType, ma.memberName());
                 current.instructions.add(new Mir.FieldLoadInstr(ma.line(), oldVal, recv, owner, ma.memberName(), isStatic, syn.member.field, syn.member.javaField));
-                finalVal = ctx.newValue(oldVal.type(), ma.memberName());
-                if (oldVal.type().kind() == IrType.Kind.STRING && "+".equals(binOp)) {
-                    current.instructions.add(new Mir.ConcatInstr(ma.line(), finalVal, List.of(oldVal, val), true));
-                } else {
-                    current.instructions.add(new Mir.BinaryInstr(ma.line(), finalVal, binOp, oldVal, val));
-                }
             }
+            Mir.Value val = lowerExpr(ctx, current, ma.value());
+            current = latestOpenBlock(ctx, current);
+            Mir.Value finalVal = oldVal == null ? val : compoundValue(ctx,current,ma.line(),ma.memberName(),ma.operator(),fieldType,oldVal,val);
             current.instructions.add(new Mir.FieldStoreInstr(ma.line(), recv, owner, ma.memberName(), finalVal, isStatic, syn.member.field, syn.member.javaField));
             ctx.expressionEnd = current;
             return current;
@@ -752,20 +757,16 @@ public final class MirBuilder {
             current = latestOpenBlock(ctx, current);
             Mir.Value idx = lowerExpr(ctx, current, ia.index());
             current = latestOpenBlock(ctx, current);
+            Mir.Value oldElem = null;
+            IrType elemType = null;
+            if (!"=".equals(ia.operator())) {
+                elemType = syn != null && syn.javaArrayComponent != null ? IrType.fromJavaType(syn.javaArrayComponent) : ia.value().type();
+                oldElem = ctx.newValue(elemType, "$elem");
+                current.instructions.add(new Mir.ArrayLoadInstr(ia.line(), oldElem, arr, idx, syn != null ? syn.javaArrayComponent : null, syn != null ? syn.receiver.genericType : null));
+            }
             Mir.Value val = lowerExpr(ctx, current, ia.value());
             current = latestOpenBlock(ctx, current);
-            Mir.Value finalVal = val;
-            if (!"=".equals(ia.operator())) {
-                String binOp = ia.operator().substring(0, ia.operator().length() - 1);
-                Mir.Value oldElem = ctx.newValue(val.type(), "$elem");
-                current.instructions.add(new Mir.ArrayLoadInstr(ia.line(), oldElem, arr, idx, syn != null ? syn.javaArrayComponent : null, syn != null ? syn.receiver.genericType : null));
-                finalVal = ctx.newValue(oldElem.type(), "$elem");
-                if (oldElem.type().kind() == IrType.Kind.STRING && "+".equals(binOp)) {
-                    current.instructions.add(new Mir.ConcatInstr(ia.line(), finalVal, List.of(oldElem, val), true));
-                } else {
-                    current.instructions.add(new Mir.BinaryInstr(ia.line(), finalVal, binOp, oldElem, val));
-                }
-            }
+            Mir.Value finalVal = oldElem == null ? val : compoundValue(ctx, current, ia.line(), "$elem", ia.operator(), elemType, oldElem, val);
             current.instructions.add(new Mir.ArrayStoreInstr(ia.line(), arr, idx, finalVal, syn != null ? syn.javaArrayComponent : null, syn != null ? syn.receiver.genericType : null));
             ctx.expressionEnd = current;
             return current;
@@ -919,6 +920,12 @@ public final class MirBuilder {
             Ast.ForEach syn = fe.syntax();
             Mir.Value coll = lowerExpr(ctx, current, fe.collection());
             current = latestOpenBlock(ctx, current);
+            if(interop!=null && fe.varSymbol()!=null && ("иркут.память.Буфер".equals(coll.type().className()) || "иркут.память.Срез".equals(coll.type().className()))) {
+                IrType item=IrType.fromSemantic(fe.varSymbol().type,fe.varSymbol().className);
+                String suffix=MemoryIterationPlan.suffix(item);
+                var snapshots= suffix==null ? MemoryIterationPlan.analyze(fe,interop) : Map.<Ast.Member,MemoryIterationPlan.Access>of();
+                if(suffix!=null || !snapshots.isEmpty())return lowerMemoryLoop(ctx,current,fe,coll,item,suffix,snapshots);
+            }
             if (syn != null && (syn.javaArrayComponent != null || syn.irkutArrayElementClass != null)) {
                 Mir.Value zero = ctx.newValue(IrType.INT, "$idx0");
                 current.instructions.add(new Mir.ConstInstr(fe.line(), zero, 0));
@@ -970,8 +977,16 @@ public final class MirBuilder {
                 return exitBlock;
             }
 
-            Mir.Value iter = ctx.newValue(IrType.ofObject("java.util.Iterator", false), "$iter");
-            current.instructions.add(new Mir.CallInstr(fe.line(), iter, "java/lang/Iterable", "iterator", coll, List.of(), true, null, null, null, null));
+            IrType itemType = fe.varSymbol() != null ? IrType.fromSemantic(fe.varSymbol().type, fe.varSymbol().className) : IrType.OBJECT;
+            boolean listCursor = primitiveLists && "иркут.коллекции.Список".equals(coll.type().className())
+                && syn != null && PrimitiveCollectionTypes.kind(syn.collection.genericType, "Список") != 0 && itemType.isPrimitive();
+            boolean setCursor = primitiveHashes && "иркут.коллекции.Множество".equals(coll.type().className())
+                && syn != null && PrimitiveCollectionTypes.kind(syn.collection.genericType, "Множество") != 0 && itemType.isPrimitive();
+            boolean primitiveCursor = listCursor || setCursor;
+            String iterOwner = listCursor ? "иркут/коллекции/Список$Cursor" : setCursor ? "иркут/коллекции/Множество$Cursor" : "java/util/Iterator";
+            Mir.Value iter = ctx.newValue(IrType.ofObject(iterOwner.replace('/', '.'), false), "$iter");
+            current.instructions.add(new Mir.CallInstr(fe.line(), iter, listCursor ? "иркут/коллекции/Список" : setCursor ? "иркут/коллекции/Множество" : "java/lang/Iterable",
+                primitiveCursor ? "итератор_примитивов" : "iterator", coll, List.of(), true, null, null, null, null));
 
             Mir.Block header = ctx.newBlock("foreach.hdr");
             Mir.Block bodyBlock = ctx.newBlock("foreach.body");
@@ -979,12 +994,12 @@ public final class MirBuilder {
             current.terminator = new Mir.JumpTerm(fe.line(), header.id);
 
             Mir.Value hasNext = ctx.newValue(IrType.BOOL, "$hasNext");
-            header.instructions.add(new Mir.CallInstr(fe.line(), hasNext, "java/util/Iterator", "hasNext", iter, List.of(), true, null, null, null, null));
+            header.instructions.add(new Mir.CallInstr(fe.line(), hasNext, iterOwner, "hasNext", iter, List.of(), true, null, null, null, null));
             header.terminator = new Mir.BranchTerm(fe.line(), hasNext, bodyBlock.id, exitBlock.id);
 
-            Mir.Value rawItem = ctx.newValue(IrType.OBJECT, "$rawItem");
-            bodyBlock.instructions.add(new Mir.CallInstr(fe.line(), rawItem, "java/util/Iterator", "next", iter, List.of(), true, null, null, null, null));
-            IrType itemType = fe.varSymbol() != null ? IrType.fromSemantic(fe.varSymbol().type, fe.varSymbol().className) : IrType.OBJECT;
+            Mir.Value rawItem = ctx.newValue(primitiveCursor ? itemType : IrType.OBJECT, "$rawItem");
+            bodyBlock.instructions.add(new Mir.CallInstr(fe.line(), rawItem, iterOwner,
+                primitiveCursor ? "следующий_"+MemoryIterationPlan.suffix(itemType) : "next", iter, List.of(), true, null, null, null, null));
             Mir.Value typedItem = emitConvertIfNeeded(ctx, bodyBlock, rawItem, itemType, fe.line());
             recordDef(ctx, bodyBlock.id, ctx.local(fe.varSymbol()), typedItem);
 
@@ -1028,7 +1043,9 @@ public final class MirBuilder {
             if (tryEnd.terminator == null) {
                 Mir.Block afterTry = tryEnd;
                 if (hasFinally) {
-                    afterTry = lowerStatements(ctx, afterTry, tc.finallyBody());
+                    Mir.Block cleanup = ctx.newBlock("finally.normal");
+                    afterTry.terminator = new Mir.JumpTerm(tc.line(), cleanup.id);
+                    afterTry = lowerStatements(ctx, cleanup, tc.finallyBody());
                 }
                 if (afterTry.terminator == null) {
                     afterTry.terminator = new Mir.JumpTerm(tc.line(), joinBlock.id);
@@ -1068,7 +1085,9 @@ public final class MirBuilder {
                 if (catchEnd.terminator == null) {
                     Mir.Block afterCatch = catchEnd;
                     if (hasFinally) {
-                        afterCatch = lowerStatements(ctx, afterCatch, tc.finallyBody());
+                        Mir.Block cleanup = ctx.newBlock("finally.catch.normal");
+                        afterCatch.terminator = new Mir.JumpTerm(c.line(), cleanup.id);
+                        afterCatch = lowerStatements(ctx, cleanup, tc.finallyBody());
                     }
                     if (afterCatch.terminator == null) {
                         afterCatch.terminator = new Mir.JumpTerm(c.line(), joinBlock.id);
@@ -1100,6 +1119,7 @@ public final class MirBuilder {
                     uncaughtBlock.terminator = new Mir.JumpTerm(tc.line(), closeTry.id);
 
                     int closeStart = closeTry.id;
+                    int additionalCloseStart = ctx.blocks.size();
                     Mir.Block closeEnd = lowerStatements(ctx, closeTry, tc.finallyBody());
                     int closeEndId = ctx.blocks.size() - 1;
                     if (closeEnd.terminator == null) {
@@ -1113,6 +1133,7 @@ public final class MirBuilder {
                     closeCatch.terminator = new Mir.JumpTerm(tc.line(), rethrowBlock.id);
 
                     for (int bId = closeStart; bId <= closeEndId; bId++) {
+                        if (bId != closeStart && bId < additionalCloseStart) continue;
                         ctx.blocks.get(bId).exceptionalSuccessors.add(closeCatch.id);
                         ctx.exceptionEdges.add(new Mir.ExceptionEdge(bId, bId, closeCatch.id, "java/lang/Throwable", "$close_exc"));
                     }
@@ -1434,13 +1455,62 @@ public final class MirBuilder {
         return null;
     }
 
-    private int extractSwitchKey(Hir.Expr pat) {
-        Integer k = tryExtractSwitchKey(pat);
-        if (k == null) throw new IllegalStateException("Ожидался целочисленный ключ switch: " + pat);
-        return k;
+
+    private JavaInterop.ResolvedMethod memoryMethod(String name,List<irkut.semantic.SemanticAnalyzer.Type> types) {
+        var method=interop.method(interop.load("иркут.память.Срез"),name,false,types,java.util.Collections.nCopies(types.size(),null));
+        if(method==null)throw new IllegalStateException("Не найден метод памяти: "+name);
+        return method;
+    }
+
+    private Mir.Value memoryCall(FuncContext ctx,Mir.Block block,int line,Mir.Value receiver,String name,IrType result,List<Mir.Value> args) {
+        var java=memoryMethod(name,args.stream().map(v->v.type().semanticType()).toList());
+        var value=ctx.newValue(result,"$memory");
+        block.instructions.add(new Mir.CallInstr(line,value,java.owner(),java.name(),receiver,args,true,null,null,java,null));
+        return value;
+    }
+
+    private Mir.Block lowerMemoryLoop(FuncContext ctx,Mir.Block current,Hir.ForEachStmt fe,Mir.Value coll,IrType item,String primitive,Map<Ast.Member,MemoryIterationPlan.Access> snapshots) {
+        int line=fe.line();
+        Mir.Value zero=ctx.newValue(IrType.LONG,"$idx0"); current.instructions.add(new Mir.ConstInstr(line,zero,0L));
+        LocalKey index=new LocalKey("$memory_index_"+current.id); recordDef(ctx,current.id,index,zero);
+        Mir.Value len=memoryCall(ctx,current,line,coll,"размер",IrType.LONG,List.of());
+        Mir.Block header=ctx.newBlock("foreach.memory.hdr"), body=ctx.newBlock("foreach.memory.body"), latch=ctx.newBlock("foreach.memory.step"), exit=ctx.newBlock("foreach.memory.exit");
+        current.terminator=new Mir.JumpTerm(line,header.id);
+        Mir.Value i=readVar(ctx,header,index,IrType.LONG,line), cmp=ctx.newValue(IrType.BOOL,"$memory_cmp");
+        header.instructions.add(new Mir.BinaryInstr(line,cmp,"<",i,len)); header.terminator=new Mir.BranchTerm(line,cmp,body.id,exit.id);
+        if(primitive!=null)recordDef(ctx,body.id,ctx.local(fe.varSymbol()),memoryCall(ctx,body,line,coll,"получить_"+primitive,item,List.of(i)));
+        else {
+            var byPath=new java.util.TreeMap<String,MemoryIterationPlan.Access>();
+            for(var a:snapshots.values())byPath.put(a.path(),a);
+            var values=new LinkedHashMap<String,Mir.Value>();
+            for(var a:byPath.values()) {
+                Mir.Value path=ctx.newValue(IrType.STRING,"$field");body.instructions.add(new Mir.ConstInstr(line,path,a.path()));
+                values.put(a.path(),memoryCall(ctx,body,line,coll,"получить_"+MemoryIterationPlan.suffix(a.type()),a.type(),List.of(i,path)));
+            }
+            for(var e:snapshots.entrySet())ctx.memorySnapshots.put(e.getKey(),values.get(e.getValue().path()));
+        }
+        ctx.loopStack.push(new LoopTarget(latch.id,exit.id,ctx.loopStack.size()+1));
+        try {
+            Set<Mir.DebugLocal> outer=ctx.scopeSnapshot();
+            if(primitive!=null)ctx.show(body,ctx.local(fe.varSymbol()),line);
+            Mir.Block end=lowerStatements(ctx,body,fe.body()); ctx.scopeTo(end,outer,line);
+            if(end.terminator==null)end.terminator=new Mir.JumpTerm(line,latch.id);
+        } finally {ctx.loopStack.pop();for(var key:snapshots.keySet())ctx.memorySnapshots.remove(key);}
+        Mir.Value previous=readVar(ctx,latch,index,IrType.LONG,line), one=ctx.newValue(IrType.LONG,"$one"), next=ctx.newValue(IrType.LONG,index.name);
+        latch.instructions.add(new Mir.ConstInstr(line,one,1L));latch.instructions.add(new Mir.BinaryInstr(line,next,"+",previous,one));recordDef(ctx,latch.id,index,next);
+        latch.terminator=new Mir.JumpTerm(line,header.id);ctx.expressionEnd=exit;return exit;
     }
 
     private Mir.Value lowerExpr(FuncContext ctx, Mir.Block current, Hir.Expr expr) {
+        Mir.Value raw = lowerExprUnchecked(ctx, current, expr);
+        if (expr.syntax() == null || !expr.syntax().implicitPlatformCheck || raw == null || !raw.type().isReference()) return raw;
+        current = latestOpenBlock(ctx, current);
+        Mir.Value checked = ctx.newValue(raw.type(), "$platform_nonnull");
+        current.instructions.add(new Mir.CheckNotNullInstr(expr.line(), checked, raw));
+        return checked;
+    }
+
+    private Mir.Value lowerExprUnchecked(FuncContext ctx, Mir.Block current, Hir.Expr expr) {
         ctx.expressionEnd = current;
         if (expr == null) {
             throw new IllegalArgumentException("Ожидалось непустое выражение HIR при понижении в MIR");
@@ -1504,6 +1574,8 @@ public final class MirBuilder {
         }
         if (expr instanceof Hir.FieldRefExpr fr) {
             Ast.Member syn = fr.syntax();
+            Mir.Value snapshot=ctx.memorySnapshots.get(syn);
+            if(snapshot!=null)return snapshot;
             if (syn != null && (syn.primitiveClassOwner != null || syn.classLiteralJvm != null)) {
                 Mir.Value res = ctx.newValue(fr.type(), "$class");
                 String target = syn.primitiveClassOwner != null ? syn.primitiveClassOwner : syn.classLiteralJvm;
@@ -1849,7 +1921,12 @@ public final class MirBuilder {
                 current.instructions.add(new Mir.ConstInstr(le.line(), idx, i));
                 Mir.Value elem = lowerExpr(ctx, current, le.elements().get(i));
                 current = latestOpenBlock(ctx, current);
-                current.instructions.add(new Mir.ArrayStoreInstr(le.line(), arr, idx, elem, null, le.syntax() != null ? le.syntax().genericType : null));
+                String signature = le.syntax() != null ? le.syntax().genericType : null;
+                int kind = PrimitiveCollectionTypes.kind(signature, "Список", true);
+                if (kind == 0) kind = PrimitiveCollectionTypes.kind(signature, "Массив", true);
+                if (kind != 0 && elem.type().isPrimitive())
+                    elem = emitConvertIfNeeded(ctx, current, elem, PrimitiveCollectionTypes.type(kind), le.line());
+                current.instructions.add(new Mir.ArrayStoreInstr(le.line(), arr, idx, elem, null, signature));
             }
             return arr;
         }

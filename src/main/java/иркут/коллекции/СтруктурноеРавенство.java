@@ -2,7 +2,6 @@ package иркут.коллекции;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -15,6 +14,12 @@ final class СтруктурноеРавенство {
         // allocating the cycle-detection graph for this common hot path.
         if(left==right)return true;
         if(left instanceof Массив<?> a && right instanceof Массив<?> b
+                && a.совместимыйПримитивныйТип(b))return a.одинаковыеПримитивы(b);
+        if(left instanceof Список<?> a && right instanceof Список<?> b
+                && a.совместимыйПримитивныйТип(b))return a.одинаковыеПримитивы(b);
+        if(left instanceof Словарь<?,?> a && right instanceof Словарь<?,?> b
+                && a.совместимыйПримитивныйТип(b))return a.одинаковыеПримитивы(b);
+        if(left instanceof Множество<?> a && right instanceof Множество<?> b
                 && a.совместимыйПримитивныйТип(b))return a.одинаковыеПримитивы(b);
         return сравнить(left,right,new IdentityHashMap<>());
     }
@@ -32,6 +37,7 @@ final class СтруктурноеРавенство {
         boolean result;
         if(left instanceof Список<?> a && right instanceof Список<?> b) {
             if(a.размер()!=b.размер())result=false;
+            else if(a.совместимыйПримитивныйТип(b))result=a.одинаковыеПримитивы(b);
             else {
                 result=true;
                 for(int i=0;i<a.размер();i++)if(!сравнить(a.получить(i),b.получить(i),seen)){
@@ -48,15 +54,19 @@ final class СтруктурноеРавенство {
                 }
             }
         } else if(left instanceof Словарь<?,?> a && right instanceof Словарь<?,?> b) {
-            Map<?,?> av=a.содержимое(),bv=b.содержимое();
-            result=av.size()==bv.size();
-            if(result)for(var e:av.entrySet()) {
-                if(!bv.containsKey(e.getKey()) || !сравнить(e.getValue(),bv.get(e.getKey()),seen)){
-                    result=false;break;
+            if(a.совместимыйПримитивныйТип(b)) result=a.одинаковыеПримитивы(b);
+            else {
+                Map<?,?> av=a.содержимое(),bv=b.содержимое();
+                result=av.size()==bv.size();
+                if(result)for(var e:av.entrySet()) {
+                    if(!bv.containsKey(e.getKey()) || !сравнить(e.getValue(),bv.get(e.getKey()),seen)){
+                        result=false;break;
+                    }
                 }
             }
         } else if(left instanceof Множество<?> a && right instanceof Множество<?> b) {
             if(a.размер()!=b.размер())result=false;
+            else if(a.совместимыйПримитивныйТип(b))result=a.одинаковыеПримитивы(b);
             else {
                 List<Object> unmatched=new ArrayList<>();
                 b.forEach(unmatched::add);
@@ -87,6 +97,9 @@ final class СтруктурноеРавенство {
         // An acyclic primitive array needs no identity-based cycle tracking.
         if(value instanceof Массив<?> array && array.примитивный())
             return array.хешПримитивов();
+        if(value instanceof Список<?> list && list.примитивный())return list.хешПримитивов();
+        if(value instanceof Словарь<?,?> map && map.примитивный())return map.хешПримитивов();
+        if(value instanceof Множество<?> set && set.примитивный())return set.хешПримитивов();
         return вычислитьХеш(value,new IdentityHashMap<>());
     }
     private static int вычислитьХеш(Object value,IdentityHashMap<Object,Boolean> active) {
@@ -97,8 +110,11 @@ final class СтруктурноеРавенство {
         int hash;
         try {
             if(value instanceof Список<?> list) {
-                hash=1;
-                for(Object item:list)hash=31*hash+вычислитьХеш(item,active);
+                if(list.примитивный())hash=list.хешПримитивов();
+                else {
+                    hash=1;
+                    for(Object item:list)hash=31*hash+вычислитьХеш(item,active);
+                }
             } else if(value instanceof Массив<?> array) {
                 if(array.примитивный()) hash=array.хешПримитивов();
                 else {
@@ -106,10 +122,12 @@ final class СтруктурноеРавенство {
                     for(Object item:array)hash=31*hash+вычислитьХеш(item,active);
                 }
             } else if(value instanceof Словарь<?,?> map) {
+                if(map.примитивный()) return map.хешПримитивов();
                 hash=0;
                 for(var entry:map.содержимое().entrySet())
                     hash+=Objects.hashCode(entry.getKey())^вычислитьХеш(entry.getValue(),active);
             } else {
+                if(value instanceof Множество<?> set && set.примитивный()) return set.хешПримитивов();
                 hash=0;
                 for(Object item:(Множество<?>)value)hash+=вычислитьХеш(item,active);
             }

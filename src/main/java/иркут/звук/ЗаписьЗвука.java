@@ -1,0 +1,13 @@
+package иркут.звук;
+import иркут.рантайм.IrkutMetadata;
+import java.io.*;
+@IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION,module="иркут.звук")
+public final class ЗаписьЗвука implements AutoCloseable {
+    private final RandomAccessFile file;private final ФорматЗвука f;private long frames;private boolean closed;private double peak,rms;
+    public ЗаписьЗвука(String path,ФорматЗвука f)throws IOException{this.f=java.util.Objects.requireNonNull(f);file=new RandomAccessFile(path,"rw");try{file.setLength(0);file.writeBytes("RIFF");le(36,4);file.writeBytes("WAVEfmt ");le(16,4);le(1,2);le(f.каналы(),2);le(f.частота(),4);le(f.частота()*f.каналы()*2,4);le(f.каналы()*2,2);le(16,2);file.writeBytes("data");le(0,4);}catch(IOException e){file.close();throw e;}}
+    private void le(long x,int n)throws IOException{for(int i=0;i<n;i++)file.write((int)(x>>>(i*8))&255);}
+    public synchronized void записать(float[] a,int off,int n)throws IOException{if(closed)throw new IOException("Запись закрыта");int c=f.каналы();if(off<0||n<0||((long)off+n)*c>a.length)throw new IndexOutOfBoundsException();if(n>(0xffffffffL-36)/(2*c)-frames)throw new IOException("Предел RIFF 4 ГиБ");double p=0,s=0;for(int i=off*c;i<(off+n)*c;i++){if(!Float.isFinite(a[i])||Math.abs(a[i])>1)throw new IllegalArgumentException("PCM");}byte[] buf=new byte[Math.min(8192,Math.max(2,n*c*2))];int at=0;for(int i=off*c;i<(off+n)*c;i++){float x=a[i];p=Math.max(p,Math.abs(x));s+=(double)x*x;int v=Math.round(x*(x<0?32768:32767));buf[at++]=(byte)v;buf[at++]=(byte)(v>>8);if(at==buf.length){file.write(buf);at=0;}}if(at>0)file.write(buf,0,at);frames+=n;peak=p;rms=n==0?0:Math.sqrt(s/(n*c));}
+    public long записать_из(ИсточникЗвука source,long maximum)throws IOException{if(maximum<0||!f.equals(source.формат()))throw new IllegalArgumentException();float[] block=new float[4096*f.каналы()];long n=0,idle=System.nanoTime();while(n<maximum){int wanted=(int)Math.min(4096,maximum-n),k=source.читать(block,0,wanted);if(k<0)break;if(k>wanted)throw new IOException("Размер блока");if(k==0){if(System.nanoTime()-idle>30_000_000_000L)throw new IOException("Нет данных 30 секунд");try{Thread.sleep(2);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException(e);}continue;}записать(block,0,k);n+=k;idle=System.nanoTime();}return n;}
+    public synchronized long кадры(){return frames;}public synchronized double пик(){return peak;}public synchronized double среднеквадратичное(){return rms;}
+    @Override public synchronized void close()throws IOException{if(closed)return;closed=true;try{long n=frames*f.каналы()*2;file.seek(4);le(n+36,4);file.seek(40);le(n,4);}finally{file.close();}}
+}

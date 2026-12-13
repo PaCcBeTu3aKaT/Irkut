@@ -1,0 +1,6 @@
+Manifest-Version: 1.0
+Main-Class: irkut.vulkan.LwjglWorker
+Class-Path: lwjgl/lwjgl.jar lwjgl/lwjgl-vulkan.jar lwjgl/lwjgl-natives-linux.jar lwjgl/lwjgl-natives-windows.jar lwjgl/lwjgl-glfw.jar lwjgl/lwjgl-glfw-natives-linux.jar lwjgl/lwjgl-glfw-natives-windows.jar
+Irkut-Vulkan-Embedded: 1
+Irkut-Vulkan-Protocol: 3
+

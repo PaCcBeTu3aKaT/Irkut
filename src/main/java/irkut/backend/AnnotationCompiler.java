@@ -41,9 +41,9 @@ public final class AnnotationCompiler {
         return interop.fieldNullness(field);
     }
 
-    public List<ClassFile.AnnotationInfo> compile(List<Ast.AnnotationUse> syntax, List<String> imports,
+    public List<JvmClassEmitter.AnnotationInfo> compile(List<Ast.AnnotationUse> syntax, List<String> imports,
                                                     String file, ElementType placement) {
-        Map<JavaInterop.JavaType, List<ClassFile.AnnotationInfo>> grouped = new LinkedHashMap<>();
+        Map<JavaInterop.JavaType, List<JvmClassEmitter.AnnotationInfo>> grouped = new LinkedHashMap<>();
         Map<JavaInterop.JavaType, Token> firstTokens = new LinkedHashMap<>();
         for (Ast.AnnotationUse annotation : syntax) {
             Token token = annotation.token();
@@ -83,15 +83,15 @@ public final class AnnotationCompiler {
                 }
             }
             RetentionPolicy policy = readRetention(model);
-            ClassFile.AnnotationInfo info = new ClassFile.AnnotationInfo(
+            JvmClassEmitter.AnnotationInfo info = new JvmClassEmitter.AnnotationInfo(
                 type.descriptor(), Map.copyOf(values), policy == RetentionPolicy.RUNTIME);
             firstTokens.putIfAbsent(type, token);
             grouped.computeIfAbsent(type, k -> new ArrayList<>()).add(info);
         }
-        List<ClassFile.AnnotationInfo> result = new ArrayList<>();
-        for (Map.Entry<JavaInterop.JavaType, List<ClassFile.AnnotationInfo>> entry : grouped.entrySet()) {
+        List<JvmClassEmitter.AnnotationInfo> result = new ArrayList<>();
+        for (Map.Entry<JavaInterop.JavaType, List<JvmClassEmitter.AnnotationInfo>> entry : grouped.entrySet()) {
             JavaInterop.JavaType type = entry.getKey();
-            List<ClassFile.AnnotationInfo> items = entry.getValue();
+            List<JvmClassEmitter.AnnotationInfo> items = entry.getValue();
             if (items.size() == 1) {
                 RetentionPolicy policy = readRetention(type.model());
                 if (policy != RetentionPolicy.SOURCE) result.add(items.getFirst());
@@ -111,7 +111,7 @@ public final class AnnotationCompiler {
                 }
                 RetentionPolicy containerPolicy = readRetention(container.model());
                 if (containerPolicy != RetentionPolicy.SOURCE) {
-                    result.add(new ClassFile.AnnotationInfo(
+                    result.add(new JvmClassEmitter.AnnotationInfo(
                         container.descriptor(),
                         Map.of("value", List.copyOf(items)),
                         containerPolicy == RetentionPolicy.RUNTIME));
@@ -201,7 +201,7 @@ public final class AnnotationCompiler {
             }
             JavaInterop.JavaType cls = resolveAnnotationClass(rawName, imports);
             if (cls == null) throw fail(at, file, "Java-класс для аннотации не найден: " + rawName);
-            return new ClassFile.ClassRefValue(cls.descriptor());
+            return new JvmClassEmitter.ClassRefValue(cls.descriptor());
         }
         if (expected.isEnum()) {
             String enumConstant = qualified(input);
@@ -210,7 +210,7 @@ public final class AnnotationCompiler {
             if (!interop.hasEnumConstant(expected, constantName)) {
                 throw fail(at, file, "Нет такой enum-константы: " + constantName);
             }
-            return new ClassFile.EnumRefValue(expected.descriptor(), constantName);
+            return new JvmClassEmitter.EnumRefValue(expected.descriptor(), constantName);
         }
         if (!(input instanceof Ast.Expr expression)) throw fail(at, file, "Недопустимое значение аннотации");
         Object value;

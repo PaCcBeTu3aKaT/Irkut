@@ -1,0 +1,50 @@
+package иркут.физика;
+
+import иркут.рантайм.IrkutMetadata;
+import иркут.математика.*;
+import java.util.*;
+import java.math.*;
+
+public final class ВязкийГазND {
+    private ВязкийГазND() {}
+    private static int neighbor(int i,int axis,int dir,int[] shape,int[] stride,int[] bc){int x=i/stride[axis]%shape[axis],y=x+dir;if(y<0||y>=shape[axis])y=bc[axis]==0?Math.floorMod(y,shape[axis]):x;return i+(y-x)*stride[axis];}
+    private static double wallSign(int bc,int axis,int component){return bc==3||bc==2&&axis==component?-1:1;}
+    private static double derivative(double[] v,int d,int i,int component,int axis,int[] shape,int[] stride,int[] bc,double[] h){int l=neighbor(i,axis,-1,shape,stride,bc),r=neighbor(i,axis,1,shape,stride,bc);double lo=v[l*d+component],hi=v[r*d+component];if(l==i)lo*=wallSign(bc[axis],axis,component);if(r==i)hi*=wallSign(bc[axis],axis,component);return (hi-lo)/(2*h[axis]);}
+    private static void faceInto(double[] u,double[] v,double[] p,double[] temp,int d,int cols,int l,int r,int a,int[] shape,int[] stride,int[] bc,double[] h,double gamma,double viscosity,double conductivity,boolean leftGhost,boolean rightGhost,double[] ul,double[] ur,double[] vl,double[] vr,double[] fl,double[] fr,double[] f,double[] grad){
+        int lOff=l*cols,rOff=r*cols,vlOff=l*d,vrOff=r*d;
+        System.arraycopy(u,lOff,ul,0,cols);System.arraycopy(u,rOff,ur,0,cols);
+        System.arraycopy(v,vlOff,vl,0,d);System.arraycopy(v,vrOff,vr,0,d);
+        int wall=(leftGhost||rightGhost)?bc[a]:0;
+        if(wall>=2){if(leftGhost){for(int j=0;j<d;j++){double sign=wallSign(wall,a,j);ul[j+1]*=sign;vl[j]*=sign;}}else{for(int j=0;j<d;j++){double sign=wallSign(wall,a,j);ur[j+1]*=sign;vr[j]*=sign;}}}
+        fluxInto(ul,p[l],a,fl,d);fluxInto(ur,p[r],a,fr,d);
+        double speed=Math.max(Math.abs(vl[a])+Math.sqrt(gamma*p[l]/ul[0]),Math.abs(vr[a])+Math.sqrt(gamma*p[r]/ur[0]));
+        for(int j=0;j<cols;j++)f[j]=.5*fl[j]+.5*fr[j]-.5*speed*(ur[j]-ul[j]);
+        if(wall>=2){f[0]=0;f[d+1]=0;for(int j=0;j<d;j++)if(j!=a)f[j+1]=0;}
+        for(int j=0;j<d;j++)for(int k=0;k<d;k++){if(k==a)grad[j*d+k]=(vr[j]-vl[j])/h[k];else{double gl=derivative(v,d,l,j,k,shape,stride,bc,h),gr=derivative(v,d,r,j,k,shape,stride,bc,h);if(leftGhost)gl*=wallSign(wall,a,j);if(rightGhost)gr*=wallSign(wall,a,j);grad[j*d+k]=.5*gl+.5*gr;}}
+        double div=0;for(int j=0;j<d;j++)div+=grad[j*d+j];
+        for(int j=0;j<d;j++){double tau=viscosity*(grad[j*d+a]+grad[a*d+j]-(j==a?2*div/3:0));f[j+1]-=tau;f[d+1]-=tau*(.5*vl[j]+.5*vr[j]);}
+        f[d+1]-=conductivity*(temp[r]-temp[l])/h[a];
+    }
+    private static double pressure(double[] u,int off,int cols,double gamma){double kin=0;Физика.положительное(u[off]);for(int j=1;j<cols-1;j++)kin+=.5*u[off+j]*(u[off+j]/u[off]);return Физика.положительное((gamma-1)*(u[off+cols-1]-kin));}
+    private static void fluxInto(double[] u,double p,int a,double[] f,int d){double v=u[a+1]/u[0];f[0]=u[a+1];for(int j=0;j<d;j++)f[j+1]=u[j+1]*v+(j==a?p:0);f[d+1]=(u[d+1]+p)*v;}
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица навье_стокс(Матрица initial, Вектор sizes, Вектор spacing, double duration, double gamma, double gasConstant, double viscosity, double conductivity, double cfl, int maxSteps) {return solve(initial,sizes,spacing,duration,gamma,gasConstant,viscosity,conductivity,cfl,maxSteps,new int[sizes.size()],0);}
+    private static Матрица solve(Матрица initial, Вектор sizes, Вектор spacing, double duration, double gamma, double gasConstant, double viscosity, double conductivity, double cfl, int maxSteps,int[] bc,double mixingLength) {
+        int d=sizes.size(),cols=d+2;if(d<1||d>3||spacing.size()!=d||initial.cols()!=cols||!(gamma>1&&Double.isFinite(gamma)&&cfl>0&&cfl<=.3)||maxSteps<1)throw new IllegalArgumentException("Размер или параметры газа");Физика.неотрицательное(duration);Физика.положительное(gasConstant);Физика.неотрицательное(viscosity);Физика.неотрицательное(conductivity);int[] shape=new int[d],stride=new int[d];int n=1;double[] h=spacing.data(),sData=sizes.data();for(int j=0;j<d;j++){double q=sData[j];if(!(q>=2&&q<=Integer.MAX_VALUE&&q==Math.rint(q)))throw new IllegalArgumentException("Размер сетки");stride[j]=n;shape[j]=(int)q;n=Math.multiplyExact(n,shape[j]);Физика.положительное(h[j]);}if(initial.rows()!=n)throw new IllegalArgumentException("Размер сетки");double cv=gasConstant/(gamma-1);double[] u=initial.data();for(int i=0;i<n;i++){int o=i*cols;double rho=Физика.положительное(u[o]),p=Физика.положительное(u[o+d+1]),energy=p/(gamma-1);for(int j=1;j<=d;j++){energy+=.5*rho*u[o+j]*u[o+j];u[o+j]*=rho;}u[o+d+1]=Физика.конечное(energy);pressure(u,o,cols,gamma);}double[] v=new double[n*d],p=new double[n],temp=new double[n],mu=new double[n],delta=new double[n*cols],ul=new double[cols],ur=new double[cols],vl=new double[d],vr=new double[d],fl=new double[cols],fr=new double[cols],f=new double[cols],grad=new double[d*d];double time=0;for(int step=0;time<duration;step++){if(step>=maxSteps)throw new ArithmeticException("Лимит шагов");if(Thread.currentThread().isInterrupted())throw new java.util.concurrent.CancellationException();double maxRate=0;for(int i=0;i<n;i++){int o=i*cols,vo=i*d;p[i]=pressure(u,o,cols,gamma);temp[i]=p[i]/u[o]/gasConstant;double sound=Math.sqrt(gamma*p[i]/u[o]),rate=0,diff=Math.max(2*viscosity,conductivity/cv)/u[o];for(int j=0;j<d;j++){v[vo+j]=u[o+j+1]/u[o];rate+=(Math.abs(v[vo+j])+sound)/h[j]+2*diff/h[j]/h[j];}maxRate=Math.max(maxRate,rate);}Arrays.fill(mu,viscosity);if(mixingLength>0){double maximum=0,minRho=Double.POSITIVE_INFINITY;for(int i=0;i<n;i++){double strain=0;for(int j=0;j<d;j++)for(int k=0;k<d;k++)strain=Math.hypot(strain,.5*derivative(v,d,i,j,k,shape,stride,bc,h)+.5*derivative(v,d,i,k,j,shape,stride,bc,h));mu[i]=Физика.конечное(viscosity+u[i*cols]*mixingLength*mixingLength*Math.sqrt(2)*strain);maximum=Math.max(maximum,mu[i]-viscosity);minRho=Math.min(minRho,u[i*cols]);}for(double z:h)maxRate+=4*(maximum/minRho)/z/z;}double dt=Math.min(duration-time,cfl/maxRate);if(!(dt>0&&time+dt>time))throw new ArithmeticException("Шаг");Arrays.fill(delta,0);for(int a=0;a<d;a++)for(int i=0;i<n;i++){int r=neighbor(i,a,1,shape,stride,bc);boolean rightGhost=r==i;faceInto(u,v,p,temp,d,cols,i,r,a,shape,stride,bc,h,gamma,.5*mu[i]+.5*mu[r],conductivity,false,rightGhost,ul,ur,vl,vr,fl,fr,f,grad);int iOff=i*cols,rOff=r*cols;for(int j=0;j<cols;j++){double q=Физика.конечное(dt/h[a]*f[j]);delta[iOff+j]-=q;if(!rightGhost)delta[rOff+j]+=q;}if(bc[a]!=0&&i/stride[a]%shape[a]==0){faceInto(u,v,p,temp,d,cols,i,i,a,shape,stride,bc,h,gamma,mu[i],conductivity,true,false,ul,ur,vl,vr,fl,fr,f,grad);for(int j=0;j<cols;j++)delta[iOff+j]+=Физика.конечное(dt/h[a]*f[j]);}}for(int i=0;i<n;i++){int o=i*cols;for(int j=0;j<cols;j++)u[o+j]=Физика.конечное(u[o+j]+delta[o+j]);pressure(u,o,cols,gamma);}time=dt==duration-time?duration:time+dt;}for(int i=0;i<n;i++){int o=i*cols;double pr=pressure(u,o,cols,gamma);for(int j=1;j<=d;j++)u[o+j]/=u[o];u[o+d+1]=pr;}return new Матрица(n,cols,u);
+    }
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица navierStokes(Матрица initial, Вектор sizes, Вектор spacing, double duration, double gamma, double gasConstant, double viscosity, double conductivity, double cfl, int maxSteps) { return навье_стокс(initial, sizes, spacing, duration, gamma, gasConstant, viscosity, conductivity, cfl, maxSteps); }
+
+
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица навье_стокс_границы(Матрица initial,Вектор sizes,Вектор spacing,double duration,double gamma,double gasConstant,double viscosity,double conductivity,double cfl,int maxSteps,Вектор boundaries){if(boundaries.size()!=sizes.size())throw new IllegalArgumentException("Границы");int[] bc=new int[boundaries.size()];for(int i=0;i<bc.length;i++){double v=boundaries.get(i);if(!(v>=0&&v<=3&&v==Math.rint(v)))throw new IllegalArgumentException("Граница: 0 периодическая, 1 выход, 2 скольжение, 3 неподвижная стенка");bc[i]=(int)v;}return solve(initial,sizes,spacing,duration,gamma,gasConstant,viscosity,conductivity,cfl,maxSteps,bc,0);}
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица navierStokesBounded(Матрица initial,Вектор sizes,Вектор spacing,double duration,double gamma,double gasConstant,double viscosity,double conductivity,double cfl,int maxSteps,Вектор boundaries){return навье_стокс_границы(initial,sizes,spacing,duration,gamma,gasConstant,viscosity,conductivity,cfl,maxSteps,boundaries);}
+
+
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица лес_смагоринский(Матрица initial,Вектор sizes,Вектор spacing,double duration,double gamma,double gasConstant,double viscosity,double conductivity,double cfl,int maxSteps,Вектор boundaries,double coefficient,double filterWidth){if(boundaries.size()!=sizes.size())throw new IllegalArgumentException("Границы");int[] bc=new int[boundaries.size()];for(int i=0;i<bc.length;i++){double v=boundaries.get(i);if(!(v>=0&&v<=3&&v==Math.rint(v)))throw new IllegalArgumentException("Граница");bc[i]=(int)v;}double length=Физика.конечное(Физика.неотрицательное(coefficient)*Физика.положительное(filterWidth));return solve(initial,sizes,spacing,duration,gamma,gasConstant,viscosity,conductivity,cfl,maxSteps,bc,length);}
+    @IrkutMetadata(compilerVersion=IrkutMetadata.CURRENT_COMPILER_VERSION, nullability="return=nonnull")
+    public static Матрица smagorinskyLES(Матрица initial,Вектор sizes,Вектор spacing,double duration,double gamma,double gasConstant,double viscosity,double conductivity,double cfl,int maxSteps,Вектор boundaries,double coefficient,double filterWidth){return лес_смагоринский(initial,sizes,spacing,duration,gamma,gasConstant,viscosity,conductivity,cfl,maxSteps,boundaries,coefficient,filterWidth);}
+
+}

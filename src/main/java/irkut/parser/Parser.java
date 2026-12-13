@@ -21,7 +21,7 @@ public final class Parser {
             Map.entry("<", 7), Map.entry("<=", 7), Map.entry(">", 7), Map.entry(">=", 7),
             Map.entry("<<", 8), Map.entry(">>", 8), Map.entry(">>>", 8),
             Map.entry("+", 9), Map.entry("-", 9),
-            Map.entry("*", 10), Map.entry("/", 10), Map.entry("//", 10), Map.entry("%", 10));
+            Map.entry("*", 10), Map.entry("/", 10), Map.entry("//", 10), Map.entry("%", 10), Map.entry("**", 12));
     private static final List<String> TYPES = List.of("байт", "целое16", "символ", "целое32", "целое64", "дробное64", "дробное32", "логическое", "строка", "число", "ничего");
     private final List<Token> tokens;
     private final String file;
@@ -71,10 +71,24 @@ public final class Parser {
             } else if (match("окончательный") || match("окончательная") || match("окончательное")) {
                 expect("класс");
                 next=klass(previous(), false, false, true);
+            } else if (peek("значение") && checkNext("класс")) {
+                Token modifier=consume(); expect("класс"); next=valueKlass(modifier);
+            } else if (peek("структура") && next().kind()==Kind.WORD) {
+                next=denseKlass(consume());
             } else if (match("интерфейс")) next=klass(previous(), true, true, false);
             else if (match("перечисление")) next=enumKlass(previous());
             else if (match("класс")) next=klass(previous(), false, false, false);
-            else if (match("функция")) next=function(previous());
+            else if (peek("внешняя") && checkNext("функция")) {
+                Token modifier=consume(); expect("функция");
+                next=nativeFunction(modifier,annotations);
+                annotations=annotations.stream().filter(a->!a.typeName().equals("внешний")).toList();
+            } else if (peek("встроенный") && checkNext("функция")) {
+                consume(); expect("функция");
+                var fn=function(previous());fn.inlineRequired=true;next=fn;
+            } else if (peek("хвостовая") && checkNext("функция")) {
+                consume(); expect("функция");
+                var fn=function(previous());fn.tailRequired=true;next=fn;
+            } else if (match("функция")) next=function(previous());
             else {
                 if(!annotations.isEmpty())throw error(current(),"Аннотация допустима только перед объявлением класса или функции");
                 next=statement();
@@ -158,7 +172,7 @@ public final class Parser {
                 || peek("публичный") || peek("публичная") || peek("публичное")
                 || peek("приватный") || peek("приватная") || peek("приватное")
                 || peek("защищённый") || peek("защищённая") || peek("защищённое")
-                || peek("общий") || peek("статический") || peek("переопределить")
+                || peek("общий") || peek("статический") || peek("переопределить") || (peek("хвостовая") && checkNext("функция")) || (peek("встроенный") && checkNext("функция"))
                 || peek("окончательный") || peek("окончательная") || peek("окончательное")
                 || peek("абстрактный") || peek("абстрактная") || peek("абстрактное")
                 || peek("класс") || peek("интерфейс") || peek("перечисление");
@@ -205,6 +219,67 @@ public final class Parser {
         result.enumType = true;
         result.enumEntries = List.copyOf(entries);
         result.nestedTypes.addAll(nested);
+        return result;
+    }
+
+    private Ast.Klass valueKlass(Token keyword) {
+        Token className=expectKind(Kind.WORD);
+        expect("("); skipNewlines(); expect("пусть");
+        Token fieldName=expectKind(Kind.WORD); expect(":");
+        String type=parseType(); skipNewlines(); expect(")");
+        if(!java.util.Set.of("байт","целое16","символ","целое32","целое64","дробное32","дробное64","логическое").contains(type))
+            throw error(fieldName,"Класс-значение требует один ненулевой примитивный компонент");
+        Ast.Field field=new Ast.Field(fieldName,fieldName.text(),true,false,type,null);
+        field.publicAccess=true; field.valueComponent=true;
+        Ast.Parameter param=new Ast.Parameter(fieldName,fieldName.text(),type,null);
+        Ast.Member member=new Ast.Member(fieldName,new Ast.Name(keyword,"это"),fieldName.text());
+        Ast.Function ctor=new Ast.Function(keyword,"<init>",List.of(param),null,
+            new Ast.Block(List.of(new Ast.MemberAssign(fieldName,member,"=",new Ast.Name(fieldName,fieldName.text())))),null);
+        ctor.constructor=true; ctor.ownerClass=className.text(); ctor.valueConstructor=true;
+        List<Ast.Field> fields=new ArrayList<>(List.of(field));
+        List<Ast.Function> methods=new ArrayList<>(), constructors=new ArrayList<>(List.of(ctor));
+        List<Ast.Klass> nested=new ArrayList<>();
+        if(peek("{")) {
+            expect("{"); separators();
+            parseClassMembers(className.text(),false,false,false,fields,methods,nested,constructors);
+            expect("}");
+        }
+        if(fields.stream().anyMatch(f->!f.valueComponent && (!f.computed() || f.mutable || f.staticMember)) || constructors.size()!=1 || !nested.isEmpty())
+            throw error(keyword,"Класс-значение допускает только один компонент, методы и вычисляемые неизменяемые свойства");
+        if(methods.stream().anyMatch(m->m.name.equals("equals") || m.name.equals("hashCode")))
+            throw error(keyword,"Равенство и хеш класса-значения определяются компонентом");
+        Ast.Klass result=new Ast.Klass(keyword,className.text(),fields,methods,constructors,null,List.of(),false,false,true);
+        result.valueType=true;
+        return result;
+    }
+
+    private Ast.Klass denseKlass(Token keyword) {
+        Token className=expectKind(Kind.WORD);
+        skipNewlines(); expect("{"); separators();
+        List<Ast.Field> fields=new ArrayList<>();
+        List<Ast.Parameter> params=new ArrayList<>();
+        List<Ast.Stmt> init=new ArrayList<>();
+        while (peekKind(Kind.WORD) && checkNext(":")) {
+            Token name=consume(); expect(":"); String type=parseType();
+            Ast.Field field=new Ast.Field(name,name.text(),true,false,type,null);
+            field.publicAccess=true; field.denseComponent=true; fields.add(field);
+            params.add(new Ast.Parameter(name,name.text(),type,null));
+            init.add(new Ast.MemberAssign(name,new Ast.Member(name,new Ast.Name(keyword,"это"),name.text()),"=",new Ast.Name(name,name.text())));
+            endStatement(); separators();
+        }
+        if(fields.isEmpty()) throw error(keyword,"Структура требует хотя бы одно плотное поле");
+        List<Ast.Function> methods=new ArrayList<>(), constructors=new ArrayList<>();
+        List<Ast.Klass> nested=new ArrayList<>();
+        parseClassMembers(className.text(),false,false,false,fields,methods,nested,constructors);
+        expect("}");
+        if(!constructors.isEmpty() || !nested.isEmpty() || fields.stream().anyMatch(f->!f.denseComponent && (!f.computed() || f.mutable || f.staticMember)))
+            throw error(keyword,"Структура допускает только плотные поля, методы и вычисляемые неизменяемые свойства");
+        if(methods.stream().anyMatch(m->m.name.equals("equals") || m.name.equals("hashCode")))
+            throw error(keyword,"Равенство и хеш структуры определяются её полями");
+        Ast.Function ctor=new Ast.Function(keyword,"<init>",params,null,new Ast.Block(init),null);
+        ctor.constructor=true; ctor.ownerClass=className.text();
+        Ast.Klass result=new Ast.Klass(keyword,className.text(),fields,methods,List.of(ctor),null,List.of(),false,false,true);
+        result.denseType=true;
         return result;
     }
 
@@ -292,6 +367,13 @@ public final class Parser {
             boolean overriding = match("переопределить");
             boolean finalMethod = match("окончательный") || match("окончательная") || match("окончательное");
             boolean abstractMethod = match("абстрактный") || match("абстрактная") || match("абстрактное");
+            if (peek("встроенный") && checkNext("функция"))
+                throw error(current(),"Директива встроенный функция поддерживается только для функций верхнего уровня");
+            boolean tailRequired = peek("хвостовая") && checkNext("функция");
+            if(tailRequired) {
+                var modifier=consume();
+                if(anonymous)throw error(modifier,"хвостовая не поддерживается в анонимном классе");
+            }
             if (match("свойство")) {
                 if (overriding || finalMethod || abstractMethod) throw error(previous(), "Модификатор метода нельзя применить к свойству");
                 Token token = previous();
@@ -338,7 +420,7 @@ public final class Parser {
                     if (field.getter == null || (field.mutable && field.setter == null))
                         throw error(name, "Вычисляемому свойству необходимы получить и (для перем) установить");
                 } else {
-                    if (init == null && (field.mutable || declared == null))
+                    if (init == null && (declared == null || field.mutable && staticMember))
                         throw error(current(), "Свойству без инициализатора необходимы тип и пусть");
                     endStatement();
                 }
@@ -382,6 +464,7 @@ public final class Parser {
                 if(overriding && staticMember)throw error(methodToken,"Общий метод не может переопределять виртуальный метод");
                 if(abstractMethod && staticMember)throw error(methodToken,"Общий метод не может быть абстрактным");
                 method.finalMethod = finalMethod;
+                method.tailRequired = tailRequired;
                 if (abstractMethod && (method.body != null || method.expressionBody != null))
                     throw error(methodToken, "Абстрактный метод не должен иметь тела");
                 method.abstractMethod = method.body == null && method.expressionBody == null;
@@ -393,6 +476,40 @@ public final class Parser {
             } else throw error(current(), "Внутри класса ожидается свойство, поле, создать или функция");
             separators();
         }
+    }
+
+    private Ast.Function nativeFunction(Token keyword,List<Ast.AnnotationUse> annotations) {
+        var nativeAnnotations=annotations.stream().filter(a->a.typeName().equals("внешний")).toList();
+        if(nativeAnnotations.size()!=1)throw error(keyword,"Внешняя функция требует ровно одну аннотацию @внешний");
+        var values=nativeAnnotations.getFirst().values();
+        for(String key:values.keySet()) if(!java.util.Set.of("библиотека","символ","критический","заимствует","глобальный_результат","результат_из").contains(key))
+            throw error(keyword,"Неизвестный параметр @внешний: "+key);
+        String library=nativeString(keyword,values.get("библиотека"),"библиотека");
+        Token name=expectKind(Kind.WORD);
+        String symbol=values.containsKey("символ")?nativeString(keyword,values.get("символ"),"символ"):name.text();
+        boolean critical=nativeBoolean(keyword,values.get("критический"));
+        boolean borrowed=nativeBoolean(keyword,values.get("заимствует"));
+        Ast.Function parsed=functionTail(keyword,name.text(),false,true);
+        if(parsed.body!=null || parsed.expressionBody!=null || parsed.declaredReturnType==null || !parsed.typeParameters.isEmpty() || parsed.parameters.stream().anyMatch(p->p.defaultValue!=null))
+            throw error(keyword,"Внешняя функция требует явную сигнатуру без тела, дженериков функции и параметров по умолчанию");
+        Ast.Function result=new Ast.Function(keyword,name.text(),parsed.parameters,parsed.declaredReturnType,new Ast.Block(List.of()),null);
+        int source=-1;
+        if(values.containsKey("результат_из")){
+            String parameter=nativeString(keyword,values.get("результат_из"),"результат_из");
+            for(int i=0;i<parsed.parameters.size();i++)if(parsed.parameters.get(i).name.equals(parameter))source=i;
+            if(source<0)throw error(keyword,"Неизвестный параметр результата_из: "+parameter);
+        }
+        result.nativeSpec=new Ast.NativeSpec(library,symbol,critical,borrowed,nativeBoolean(keyword,values.get("глобальный_результат")),source,values.containsKey("критический"));
+        return result;
+    }
+    private String nativeString(Token token,Object value,String key) {
+        if(value instanceof Ast.Literal l && l.value instanceof String s && !s.isBlank() && s.indexOf(0)<0)return s;
+        throw error(token,"Параметр @внешний "+key+" требует непустую строковую константу");
+    }
+    private boolean nativeBoolean(Token token,Object value) {
+        if(value==null)return false;
+        if(value instanceof Ast.Literal l && l.value instanceof Boolean b)return b;
+        throw error(token,"Параметр @внешний требует логическую константу");
     }
 
     private Ast.Function function(Token keyword) {
@@ -432,7 +549,7 @@ public final class Parser {
         else if (peek("(")) returnType = parseType();
         else if (peekKind(Kind.WORD) && !peek("где")) returnType = parseType();
         java.util.Map<String,String> bounds=typeBounds(typeParameters);
-        if (abstractAllowed && (peekKind(Kind.NEWLINE) || peek(";") || peek("}"))) {
+        if (abstractAllowed && (atEnd() || peekKind(Kind.NEWLINE) || peek(";") || peek("}"))) {
             endStatement();
             Ast.Function result = new Ast.Function(keyword,functionName,parameters,returnType,null,null);
             result.typeParameters=typeParameters; result.typeBounds=bounds; return result;
@@ -876,7 +993,7 @@ public final class Parser {
             Integer prec = current().kind() == Kind.STRING || current().kind() == Kind.FSTRING || current().kind() == Kind.NUMBER || current().kind() == Kind.CHAR ? null : PRECEDENCE.get(op);
             if (prec == null || prec < minPrec) break;
             Token token = consume();
-            Ast.Expr right = expression(prec + (op.equals("??") ? 0 : 1));
+            Ast.Expr right = expression(prec + (op.equals("??") || op.equals("**") ? 0 : 1));
             left = new Ast.Binary(token, left, op, right);
         }
         return left;
@@ -1118,10 +1235,34 @@ public final class Parser {
             boolean safe=match("?.");
             if(!safe)expect(".");
             Token name = expectKind(Kind.WORD);
-            if (peek("(")) receiver = new Ast.MethodCall(name, receiver, name.text(), arguments(), safe);
+            if (name.text().equals("выделить") && !safe && memoryTypeArgumentAhead(name)) {
+                expect("<"); String type=qualifiedName(); expect(">");
+                var args=new ArrayList<Ast.Argument>();
+                args.add(new Ast.Argument(name,null,new Ast.ClassLiteral(name,type)));
+                for(var arg:arguments()) {
+                    if("раскладка".equals(arg.name())) {
+                        Ast.Expr v=arg.value();
+                        if(v instanceof Ast.Name n && java.util.Set.of("AoS","SoA","авто").contains(n.name)) {
+                            Ast.Expr owner=new Ast.Member(n.token,new Ast.Member(n.token,new Ast.Name(n.token,"иркут"),"память"),"Раскладка");
+                            v=new Ast.Member(n.token,owner,n.name);
+                        }
+                        args.add(new Ast.Argument(arg.token(),null,v));
+                    } else args.add(arg);
+                }
+                var call=new Ast.MethodCall(name,receiver,name.text(),args,false);call.memoryTypeArgument=true;receiver=call;
+            } else if (peek("(")) receiver = new Ast.MethodCall(name, receiver, name.text(), arguments(), safe);
             else receiver = new Ast.Member(name, receiver, name.text(), safe);
         }
         return receiver;
+    }
+
+    private boolean memoryTypeArgumentAhead(Token name) {
+        if(!peek("<") || name.endByte()!=current().startByte())return false;
+        int at=index+1;
+        if(at>=tokens.size() || tokens.get(at).kind()!=Kind.WORD)return false;
+        at++;
+        while(at+1<tokens.size() && tokens.get(at).text().equals(".") && tokens.get(at+1).kind()==Kind.WORD)at+=2;
+        return at+1<tokens.size() && tokens.get(at).text().equals(">") && tokens.get(at+1).text().equals("(");
     }
 
     private boolean isLambdaStart() {

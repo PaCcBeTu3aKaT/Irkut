@@ -2,7 +2,7 @@ package irkut.ir.irkir;
 
 import irkut.ast.Ast;
 import irkut.backend.AnnotationCompiler;
-import irkut.backend.ClassFile;
+import irkut.backend.JvmClassEmitter;
 import irkut.interop.JavaInterop;
 import irkut.ir.InvocationPlan;
 import irkut.semantic.GenericTypes;
@@ -16,7 +16,7 @@ import java.util.Map;
 
 /**
  * Полнофункциональный прямой генератор JVM байткода из уровня JVM-LIR (JvmLir.Function)
- * в ClassFile.Code (JDK 27 Class-File API, JEP 484).
+ * в JvmClassEmitter.Code (JDK 27 Class-File API, JEP 484).
  * Поддерживает все конструкции языка: управление потоком (if, while, for, when/switch,
  * try/catch/finally, использовать), объекты, обобщения, массивы, коллекции, лямбды,
  * замыкания с изменяемым захватом, ссылки на методы, анонимные классы и Java interop.
@@ -25,6 +25,9 @@ public final class JvmLirEmitter {
     public interface ClassResolver {
         String classInternal(String name);
         boolean isInterface(String name);
+        default String topLevelOwner() { return null; }
+        default boolean primitiveLists() { return false; }
+        default boolean primitiveHashes() { return false; }
     }
 
     private final ClassResolver resolver;
@@ -46,10 +49,10 @@ public final class JvmLirEmitter {
         this.annotationCompiler = annotationCompiler;
     }
 
-    public void emit(JvmLir.Function fn, ClassFile.Code out) {
+    public void emit(JvmLir.Function fn, JvmClassEmitter.Code out) {
         out.useExplicitLocalScopes();
-        Map<String, ClassFile.Label> labels = new LinkedHashMap<>();
-        java.util.function.Function<String, ClassFile.Label> labelOf =
+        Map<String, JvmClassEmitter.Label> labels = new LinkedHashMap<>();
+        java.util.function.Function<String, JvmClassEmitter.Label> labelOf =
             name -> labels.computeIfAbsent(name, k -> out.label());
 
         List<JvmLir.LirInstr> instrs = fn.instructions();
@@ -99,6 +102,7 @@ public final class JvmLirEmitter {
                 case JvmLir.ArrayGet ag -> emitArrayGet(out, ag);
                 case JvmLir.ArrayPut ap -> emitArrayPut(out, ap);
                 case JvmLir.InvokeOp inv -> emitInvokeOp(out, inv);
+                case JvmLir.NativeCallOp nc -> emitNativeCall(out,nc);
                 case JvmLir.ConstructorInitOp ci -> emitConstructorInit(out, ci);
                 case JvmLir.ForwardCtorOp ci -> emitForwardCtor(out, ci);
                 case JvmLir.RawStoreOp rs -> {
@@ -179,7 +183,7 @@ public final class JvmLirEmitter {
                 }
                 case JvmLir.SwitchOp sw -> {
                     emitLoad(out, IrType.INT, sw.selectorSlot());
-                    Map<Integer, ClassFile.Label> targetLabels = new LinkedHashMap<>();
+                    Map<Integer, JvmClassEmitter.Label> targetLabels = new LinkedHashMap<>();
                     int min = Integer.MAX_VALUE;
                     int max = Integer.MIN_VALUE;
                     for (Map.Entry<Integer, String> e : sw.cases().entrySet()) {
@@ -188,7 +192,7 @@ public final class JvmLirEmitter {
                         max = Math.max(max, k);
                         targetLabels.put(k, labelOf.apply(e.getValue()));
                     }
-                    ClassFile.Label defLbl = labelOf.apply(sw.defaultLabel());
+                    JvmClassEmitter.Label defLbl = labelOf.apply(sw.defaultLabel());
                     if (sw.tableSwitch() && !targetLabels.isEmpty()) {
                         out.tableSwitch(min, max, defLbl, targetLabels);
                     } else {
@@ -277,7 +281,7 @@ public final class JvmLirEmitter {
         return sb.toString();
     }
 
-    private void emitConstant(ClassFile.Code out, IrType type, Object literal) {
+    private void emitConstant(JvmClassEmitter.Code out, IrType type, Object literal) {
         if (literal == null) {
             out.op(1);
             return;
@@ -317,7 +321,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitDefaultConst(ClassFile.Code out, IrType type) {
+    private void emitDefaultConst(JvmClassEmitter.Code out, IrType type) {
         switch (type.kind()) {
             case BOOL, BYTE, SHORT, CHAR, INT -> out.number(0);
             case LONG -> out.number(0L);
@@ -327,7 +331,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitLoad(ClassFile.Code out, IrType type, int slot) {
+    private void emitLoad(JvmClassEmitter.Code out, IrType type, int slot) {
         if (type == null || type.kind() == IrType.Kind.VOID) return;
         int op = switch (type.kind()) {
             case BOOL, BYTE, SHORT, CHAR, INT -> type.nullable() ? 25 : 21;
@@ -339,7 +343,7 @@ public final class JvmLirEmitter {
         out.local(op, slot);
     }
 
-    private void emitStore(ClassFile.Code out, IrType type, int slot) {
+    private void emitStore(JvmClassEmitter.Code out, IrType type, int slot) {
         if (type == null || type.kind() == IrType.Kind.VOID || slot < 0) return;
         int op = switch (type.kind()) {
             case BOOL, BYTE, SHORT, CHAR, INT -> type.nullable() ? 58 : 54;
@@ -351,7 +355,7 @@ public final class JvmLirEmitter {
         out.local(op, slot);
     }
 
-    private void emitReturnOpcode(ClassFile.Code out, IrType type) {
+    private void emitReturnOpcode(JvmClassEmitter.Code out, IrType type) {
         out.op(switch (type.kind()) {
             case BOOL, BYTE, SHORT, CHAR, INT -> type.nullable() ? 176 : 172;
             case LONG -> type.nullable() ? 176 : 173;
@@ -362,10 +366,20 @@ public final class JvmLirEmitter {
         });
     }
 
-    private void emitBinaryOp(ClassFile.Code out, JvmLir.BinaryOp bo) {
+    private void emitBinaryOp(JvmClassEmitter.Code out, JvmLir.BinaryOp bo) {
         String op = bo.operator();
         IrType l = bo.leftType();
         IrType r = bo.rightType();
+        if (op.equals("value-fp-eq") || op.equals("value-fp-ne")) {
+            if (!l.isFloatingPoint() || !l.equals(r)) throw new IllegalStateException("Некорректное сравнение компонентов класса-значения");
+            emitLoad(out,l,bo.leftSlot());emitLoad(out,r,bo.rightSlot());
+            String owner=l.equals(IrType.FLOAT)?"java/lang/Float":"java/lang/Double";
+            out.invoke(184,owner,"compare","("+l.descriptor()+l.descriptor()+")I");
+            JvmClassEmitter.Label yes=out.label(),end=out.label();
+            out.branch(op.equals("value-fp-eq")?153:154,yes);
+            out.number(0);out.branch(167,end);out.mark(yes);out.number(1);out.mark(end);
+            emitStore(out,IrType.BOOL,bo.dstSlot());return;
+        }
         if (List.of("==", "!=", "===", "!==", "<", "<=", ">", ">=").contains(op)) {
             if (l.isReference() || r.isReference() || "===".equals(op) || "!==".equals(op)) {
                 emitLoad(out, l, bo.leftSlot());
@@ -373,8 +387,8 @@ public final class JvmLirEmitter {
                 emitLoad(out, r, bo.rightSlot());
                 if (r.isPrimitive()) convertToBoxedIfNeeded(out, r);
                 if ("===".equals(op) || "!==".equals(op)) {
-                    ClassFile.Label yes = out.label();
-                    ClassFile.Label end = out.label();
+                    JvmClassEmitter.Label yes = out.label();
+                    JvmClassEmitter.Label end = out.label();
                     out.branch("===".equals(op) ? 165 : 166, yes);
                     out.number(0);
                     out.branch(167, end);
@@ -422,8 +436,8 @@ public final class JvmLirEmitter {
                     default -> 153;
                 };
             }
-            ClassFile.Label yes = out.label();
-            ClassFile.Label end = out.label();
+            JvmClassEmitter.Label yes = out.label();
+            JvmClassEmitter.Label end = out.label();
             out.branch(cmpOp, yes);
             out.number(0);
             out.branch(167, end);
@@ -435,6 +449,15 @@ public final class JvmLirEmitter {
         }
 
         IrType resType = bo.type();
+        if ("**".equals(op)) {
+            emitLoad(out, l, bo.leftSlot());
+            emitConvert(out, l, IrType.DOUBLE, false);
+            emitLoad(out, r, bo.rightSlot());
+            emitConvert(out, r, IrType.DOUBLE, false);
+            out.invoke(184, "java/lang/StrictMath", "pow", "(DD)D");
+            emitStore(out, resType, bo.dstSlot());
+            return;
+        }
         if ("/".equals(op)) {
             IrType divT = resType.kind() == IrType.Kind.FLOAT ? IrType.FLOAT : IrType.DOUBLE;
             emitLoad(out, l, bo.leftSlot());
@@ -442,6 +465,13 @@ public final class JvmLirEmitter {
             emitLoad(out, r, bo.rightSlot());
             emitConvert(out, r, divT, false);
             out.op(divT.kind() == IrType.Kind.FLOAT ? 110 : 111);
+            emitStore(out, resType, bo.dstSlot());
+            return;
+        }
+        if ("$truncRem".equals(op) || "$truncDiv".equals(op)) {
+            emitLoad(out, l, bo.leftSlot());
+            emitLoad(out, r, bo.rightSlot());
+            out.op(("$truncRem".equals(op) ? 112 : 108) + (resType.kind() == IrType.Kind.LONG ? 1 : 0));
             emitStore(out, resType, bo.dstSlot());
             return;
         }
@@ -472,7 +502,7 @@ public final class JvmLirEmitter {
         emitStore(out, resType, bo.dstSlot());
     }
 
-    private void emitArithmeticOpcode(ClassFile.Code out, String op, IrType type) {
+    private void emitArithmeticOpcode(JvmClassEmitter.Code out, String op, IrType type) {
         int code = switch (type.kind()) {
             case BOOL -> switch (op) { case "&" -> 126; case "|" -> 128; case "^" -> 130; default -> throw new IllegalStateException("Неподдерживаемый логический оператор: " + op); };
             case INT, BYTE, SHORT, CHAR -> switch (op) {
@@ -494,7 +524,7 @@ public final class JvmLirEmitter {
         out.op(code);
     }
 
-    private void emitGetField(ClassFile.Code out, JvmLir.GetField gf) {
+    private void emitGetField(JvmClassEmitter.Code out, JvmLir.GetField gf) {
         if (!gf.isStatic() && gf.receiverSlot() >= 0) {
             emitLoad(out, IrType.OBJECT, gf.receiverSlot());
             if ("length".equals(gf.name()) && gf.fieldSymbol() == null && gf.javaField() == null) {
@@ -552,7 +582,7 @@ public final class JvmLirEmitter {
         emitStore(out, gf.type(), gf.dstSlot());
     }
 
-    private void emitPutField(ClassFile.Code out, JvmLir.PutField pf) {
+    private void emitPutField(JvmClassEmitter.Code out, JvmLir.PutField pf) {
         if (pf.javaField() != null) {
             JavaInterop.ResolvedField jf = pf.javaField();
             if (!jf.isStatic()) {
@@ -591,7 +621,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitArrayGet(ClassFile.Code out, JvmLir.ArrayGet ag) {
+    private void emitArrayGet(JvmClassEmitter.Code out, JvmLir.ArrayGet ag) {
         emitLoad(out, IrType.OBJECT, ag.arraySlot());
         if (ag.arrayClassName() != null && !ag.arrayClassName().isEmpty() && !"java.lang.Object".equals(ag.arrayClassName())) {
             out.classRef(192, resolveInternal(ag.arrayClassName()));
@@ -628,7 +658,7 @@ public final class JvmLirEmitter {
         emitStore(out, ag.elementType(), ag.dstSlot());
     }
 
-    private void emitArrayPut(ClassFile.Code out, JvmLir.ArrayPut ap) {
+    private void emitArrayPut(JvmClassEmitter.Code out, JvmLir.ArrayPut ap) {
         if (ap.genericSignature() != null) {
             // ListLiteral element initialization (Список<T> or Массив<T>)
             boolean arrayLiteral = ap.genericSignature().startsWith("Массив<");
@@ -638,7 +668,7 @@ public final class JvmLirEmitter {
                 emitLoad(out, IrType.INT, ap.indexSlot());
                 int primitiveKind = primitiveArrayKind(ap.genericSignature());
                 if (primitiveKind != 0) {
-                    IrType primType = primitiveIrTypeOfKind(primitiveKind);
+                    IrType primType = PrimitiveCollectionTypes.type(primitiveKind);
                     emitLoad(out, ap.elementType(), ap.valueSlot());
                     emitConvert(out, ap.elementType(), primType, false);
                     out.invoke(182, listClass, primitiveSetterName(primitiveKind), "(I" + primType.descriptor() + ")V");
@@ -648,9 +678,16 @@ public final class JvmLirEmitter {
                     out.invoke(182, listClass, "установить", "(ILjava/lang/Object;)V");
                 }
             } else {
+                int kind = resolver.primitiveLists() ? PrimitiveCollectionTypes.kind(ap.genericSignature(), "Список") : 0;
                 emitLoad(out, ap.elementType(), ap.valueSlot());
-                if (ap.elementType().isPrimitive()) convertToBoxedIfNeeded(out, ap.elementType());
-                out.invoke(182, listClass, "добавить", "(Ljava/lang/Object;)V");
+                if (kind != 0 && ap.elementType().isPrimitive()) {
+                    IrType prim = PrimitiveCollectionTypes.type(kind);
+                    emitConvert(out, ap.elementType(), prim, false);
+                    out.invoke(182, listClass, "добавить_" + MemoryIterationPlan.suffix(prim), "(" + prim.descriptor() + ")V");
+                } else {
+                    if (ap.elementType().isPrimitive()) convertToBoxedIfNeeded(out, ap.elementType());
+                    out.invoke(182, listClass, "добавить", "(Ljava/lang/Object;)V");
+                }
             }
             return;
         }
@@ -683,7 +720,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitNewArrOp(ClassFile.Code out, JvmLir.NewArrOp na) {
+    private void emitNewArrOp(JvmClassEmitter.Code out, JvmLir.NewArrOp na) {
         if (na.rawList() != null) {
             Ast.ListLiteral lit = na.rawList();
             boolean arrayLiteral = lit.genericType != null && lit.genericType.startsWith("Массив<");
@@ -693,6 +730,10 @@ public final class JvmLirEmitter {
             if (arrayLiteral) {
                 emitLoad(out, IrType.INT, na.lengthSlot());
                 out.number(primitiveArrayKind(lit.genericType));
+                out.invoke(183, listClass, "<init>", "(II)V");
+            } else if (resolver.primitiveLists() && PrimitiveCollectionTypes.kind(lit.genericType, "Список") != 0) {
+                out.number(PrimitiveCollectionTypes.kind(lit.genericType, "Список"));
+                emitLoad(out, IrType.INT, na.lengthSlot());
                 out.invoke(183, listClass, "<init>", "(II)V");
             } else {
                 out.invoke(183, listClass, "<init>", "()V");
@@ -729,7 +770,24 @@ public final class JvmLirEmitter {
         emitStore(out, IrType.OBJECT, na.dstSlot());
     }
 
-    private void emitInvokeOp(ClassFile.Code out, JvmLir.InvokeOp inv) {
+    private void emitNativeCall(JvmClassEmitter.Code out,JvmLir.NativeCallOp nc) {
+        StringBuilder descriptor=new StringBuilder("(");
+        for(IrType type:nc.argTypes())descriptor.append(resolveJvmDescriptor(type.descriptor()));
+        String desc=descriptor.append(')').append(resolveJvmDescriptor(nc.returnType().descriptor())).toString();
+        String owner="иркут/память/Нативные";
+        out.loadConstantDynamic(owner,"связать",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/invoke/MethodHandle;",
+            "$irk$native","Ljava/lang/invoke/MethodHandle;",nc.spec().library(),nc.spec().symbol(),desc,(nc.spec().critical()?1:0)|(nc.spec().globalPointer()?2:0)|((nc.spec().pointerSource()+1)<<2));
+        for(int i=0;i<nc.argSlots().size();i++)emitLoad(out,nc.argTypes().get(i),nc.argSlots().get(i));
+        out.invoke(182,"java/lang/invoke/MethodHandle","invokeExact",desc);
+        for(int i=0;i<nc.argSlots().size();i++)if(nc.argTypes().get(i).descriptor().equals("Lиркут/память/Колбэк;")) {
+            emitLoad(out,nc.argTypes().get(i),nc.argSlots().get(i));
+            out.invoke(182,"иркут/память/Колбэк","проверить","()V");
+        }
+        if(nc.dstSlot()>=0)emitStore(out,nc.returnType(),nc.dstSlot());
+    }
+
+    private void emitInvokeOp(JvmClassEmitter.Code out, JvmLir.InvokeOp inv) {
         if ("java/io/PrintStream".equals(inv.owner()) && "print".equals(inv.name()) && inv.receiverSlot() < 0) {
             if (inv.argSlots().isEmpty()) {
                 out.field(178, "java/lang/System", "out", "Ljava/io/PrintStream;");
@@ -788,7 +846,7 @@ public final class JvmLirEmitter {
                     && inv.argSlots().size() == 2 && rawMc.object.genericType != null) {
                 int kind = primitiveArrayKind(rawMc.object.genericType);
                 if (kind != 0) {
-                    IrType prim = primitiveIrTypeOfKind(kind);
+                    IrType prim = PrimitiveCollectionTypes.type(kind);
                     emitLoad(out, IrType.OBJECT, inv.receiverSlot());
                     out.classRef(192, "иркут/коллекции/Массив");
                     emitLoad(out, inv.argTypes().get(0), inv.argSlots().get(0));
@@ -806,7 +864,7 @@ public final class JvmLirEmitter {
                     && inv.argSlots().size() == 1 && rawMc.object.genericType != null) {
                 int kind = primitiveArrayKind(rawMc.object.genericType);
                 if (kind != 0) {
-                    IrType prim = primitiveIrTypeOfKind(kind);
+                    IrType prim = PrimitiveCollectionTypes.type(kind);
                     if (inv.returnType().kind() == prim.kind() && !inv.returnType().nullable()) {
                         emitLoad(out, IrType.OBJECT, inv.receiverSlot());
                         out.classRef(192, "иркут/коллекции/Массив");
@@ -872,7 +930,8 @@ public final class JvmLirEmitter {
             Ast.MethodCall rawMc = inv.rawMethodCall();
             boolean isSuperCall = rawMc != null && rawMc.object instanceof Ast.Name n && "родитель".equals(n.name);
             boolean isStaticCall = fn.staticMember || fn.ownerClass == null;
-            String targetOwner = fn.ownerClass != null ? resolver.classInternal(fn.ownerClass) : currentOwnerInternal;
+            String targetOwner = fn.ownerClass != null ? resolver.classInternal(fn.ownerClass)
+                    : resolver.topLevelOwner() != null ? resolver.topLevelOwner() : currentOwnerInternal;
             if (!isStaticCall && inv.receiverSlot() >= 0) {
                 emitLoad(out, IrType.OBJECT, inv.receiverSlot());
                 if (!isSuperCall) out.classRef(192, targetOwner);
@@ -930,7 +989,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitBinaryArguments(ClassFile.Code out, JavaInterop.BinaryCallPlan plan,
+    private void emitBinaryArguments(JvmClassEmitter.Code out, JavaInterop.BinaryCallPlan plan,
                                      List<JavaInterop.JavaType> parameters,List<Integer> slots,List<IrType> types) {
         for(int i=0;i<parameters.size();i++) {
             int source=plan.sourceForParameter().get(i);
@@ -940,7 +999,7 @@ public final class JvmLirEmitter {
         for(int mask:plan.masks())out.number(mask);
     }
 
-    private void emitPlanFromSlots(ClassFile.Code out, InvocationPlan plan, List<Integer> argSlots, List<IrType> argTypes) {
+    private void emitPlanFromSlots(JvmClassEmitter.Code out, InvocationPlan plan, List<Integer> argSlots, List<IrType> argTypes) {
         SemanticAnalyzer.FunctionSymbol target = plan.target();
         for (int i = 0; i < target.parameters.size(); i++) {
             int sourceIdx = plan.argumentForParameter(i);
@@ -967,7 +1026,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitJavaVarargsFromSlots(ClassFile.Code out, List<Integer> argSlots, List<IrType> argTypes,
+    private void emitJavaVarargsFromSlots(JvmClassEmitter.Code out, List<Integer> argSlots, List<IrType> argTypes,
                                           int start, JavaInterop.JavaType component) {
         out.number(argSlots.size() - start);
         if (component.isPrimitive()) {
@@ -986,7 +1045,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitForwardCtor(ClassFile.Code out, JvmLir.ForwardCtorOp ci) {
+    private void emitForwardCtor(JvmClassEmitter.Code out, JvmLir.ForwardCtorOp ci) {
         out.local(25, ci.receiverSlot());
         for (int i = 0; i < ci.argSlots().size(); i++) {
             IrType type = ci.argTypes().get(i); emitLoad(out, type, ci.argSlots().get(i));
@@ -999,7 +1058,7 @@ public final class JvmLirEmitter {
         out.invoke(183, resolveInternal(ci.owner()), "<init>", desc);
     }
 
-    private void emitConstructorInit(ClassFile.Code out, JvmLir.ConstructorInitOp ci) {
+    private void emitConstructorInit(JvmClassEmitter.Code out, JvmLir.ConstructorInitOp ci) {
         // The JVM receiver is uninitialized until invokespecial: never checkcast it.
         out.local(25, ci.receiverSlot());
         int prefix = ci.enumPrefix() ? 2 : 0;
@@ -1029,7 +1088,7 @@ public final class JvmLirEmitter {
         out.invoke(183, resolveInternal(ci.owner()), "<init>", desc);
     }
 
-    private void emitNewObjOp(ClassFile.Code out, JvmLir.NewObjOp no) {
+    private void emitNewObjOp(JvmClassEmitter.Code out, JvmLir.NewObjOp no) {
         Ast.NewObject raw = no.rawNewObj();
         if (raw != null && raw.javaConstructor != null) {
             JavaInterop.ResolvedConstructor jc = raw.javaConstructor;
@@ -1050,6 +1109,20 @@ public final class JvmLirEmitter {
             if ("иркут/коллекции/Массив".equals(jc.owner()) && "(I)V".equals(jc.descriptor()) && raw.genericType != null) {
                 out.number(primitiveArrayKind(raw.genericType));
                 out.invoke(183, "иркут/коллекции/Массив", "<init>", "(II)V");
+            } else if (resolver.primitiveLists() && "иркут/коллекции/Список".equals(jc.owner()) && "()V".equals(jc.descriptor())
+                    && PrimitiveCollectionTypes.kind(raw.genericType, "Список") != 0) {
+                out.number(PrimitiveCollectionTypes.kind(raw.genericType, "Список"));
+                out.number(0);
+                out.invoke(183, jc.owner(), "<init>", "(II)V");
+            } else if (resolver.primitiveHashes() && "()V".equals(jc.descriptor())
+                    && "иркут/коллекции/Словарь".equals(jc.owner()) && PrimitiveCollectionTypes.mapKinds(raw.genericType) != null) {
+                int[] kinds = PrimitiveCollectionTypes.mapKinds(raw.genericType);
+                out.number(kinds[0]); out.number(kinds[1]);
+                out.invoke(183, jc.owner(), "<init>", "(II)V");
+            } else if (resolver.primitiveHashes() && "()V".equals(jc.descriptor())
+                    && "иркут/коллекции/Множество".equals(jc.owner()) && PrimitiveCollectionTypes.kind(raw.genericType, "Множество") != 0) {
+                out.number(PrimitiveCollectionTypes.kind(raw.genericType, "Множество"));
+                out.invoke(183, jc.owner(), "<init>", "(I)V");
             } else {
                 out.invoke(183, jc.owner(), "<init>", binary==null?jc.descriptor():binary.invokedDescriptor());
             }
@@ -1075,12 +1148,12 @@ public final class JvmLirEmitter {
         emitStore(out, IrType.OBJECT, no.dstSlot());
     }
 
-    private void emitCastOp(ClassFile.Code out, JvmLir.CastOp co) {
+    private void emitCastOp(JvmClassEmitter.Code out, JvmLir.CastOp co) {
         emitLoad(out, co.srcType(), co.srcSlot());
         if (co.safe()) {
             if (co.srcType().isPrimitive()) convertToBoxedIfNeeded(out, co.srcType());
-            ClassFile.Label fail = out.label();
-            ClassFile.Label end = out.label();
+            JvmClassEmitter.Label fail = out.label();
+            JvmClassEmitter.Label end = out.label();
             String resolved = resolveInternal(co.jvmInternal());
             out.op(89);
             out.classRef(193, resolved);
@@ -1113,7 +1186,7 @@ public final class JvmLirEmitter {
         emitStore(out, co.dstType(), co.dstSlot());
     }
 
-    private void emitConcatOp(ClassFile.Code out, JvmLir.ConcatOp cc) {
+    private void emitConcatOp(JvmClassEmitter.Code out, JvmLir.ConcatOp cc) {
         StringBuilder sig = new StringBuilder();
         StringBuilder recipe = new StringBuilder();
         for (int i = 0; i < cc.partSlots().size(); i++) {
@@ -1135,7 +1208,7 @@ public final class JvmLirEmitter {
         emitStore(out, IrType.STRING, cc.dstSlot());
     }
 
-    private void emitLambdaOp(ClassFile.Code out, JvmLir.LambdaOp lo) {
+    private void emitLambdaOp(JvmClassEmitter.Code out, JvmLir.LambdaOp lo) {
         var lam = lo.lambdaSyntax();
         if (lam == null) {
             out.op(1);
@@ -1178,7 +1251,7 @@ public final class JvmLirEmitter {
         emitStore(out, IrType.OBJECT, lo.dstSlot());
     }
 
-    private void emitAnonClassOp(ClassFile.Code out, JvmLir.AnonClassOp ac) {
+    private void emitAnonClassOp(JvmClassEmitter.Code out, JvmLir.AnonClassOp ac) {
         var syn = ac.anonSyntax();
         SemanticAnalyzer.ClassSymbol cls = syn.resolvedClass;
         String anonInternal = resolver.classInternal(cls.syntax.name);
@@ -1238,7 +1311,7 @@ public final class JvmLirEmitter {
         emitStore(out, IrType.OBJECT, ac.dstSlot());
     }
 
-    private void emitConvert(ClassFile.Code out, IrType src, IrType dst, boolean numericCast) {
+    private void emitConvert(JvmClassEmitter.Code out, IrType src, IrType dst, boolean numericCast) {
         if (src == null || dst == null || src.equals(dst)) return;
         if (numericCast && src.kind() == IrType.Kind.STRING) {
             String method = switch (dst.kind()) {
@@ -1311,7 +1384,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void unpackFromObject(ClassFile.Code out, IrType target) {
+    private void unpackFromObject(JvmClassEmitter.Code out, IrType target) {
         if (target.isPrimitive()) {
             emitUnbox(out, target);
         } else if (target.kind() == IrType.Kind.STRING) {
@@ -1321,7 +1394,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void convertToBoxedIfNeeded(ClassFile.Code out, IrType t) {
+    private void convertToBoxedIfNeeded(JvmClassEmitter.Code out, IrType t) {
         if (!t.isPrimitive()) return;
         switch (t.kind()) {
             case BYTE -> out.invoke(184, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;");
@@ -1336,7 +1409,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitUnbox(ClassFile.Code out, IrType target) {
+    private void emitUnbox(JvmClassEmitter.Code out, IrType target) {
         switch (target.kind()) {
             case BYTE -> { out.classRef(192, "java/lang/Byte"); out.invoke(182, "java/lang/Byte", "byteValue", "()B"); }
             case SHORT -> { out.classRef(192, "java/lang/Short"); out.invoke(182, "java/lang/Short", "shortValue", "()S"); }
@@ -1350,7 +1423,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void convertToJava(ClassFile.Code out, IrType src, JavaInterop.JavaType target) {
+    private void convertToJava(JvmClassEmitter.Code out, IrType src, JavaInterop.JavaType target) {
         if (target == null) return;
         if (!target.isPrimitive() && src.isPrimitive()) {
             if ("java.lang.Byte".equals(target.getName())) { out.op(145); out.invoke(184, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;"); return; }
@@ -1365,7 +1438,7 @@ public final class JvmLirEmitter {
         }
     }
 
-    private void emitAsString(ClassFile.Code out, IrType type) {
+    private void emitAsString(JvmClassEmitter.Code out, IrType type) {
         if (type.kind() == IrType.Kind.STRING && !type.nullable()) return;
         if (type.isReference()) out.invoke(184, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;");
         else if (type.kind() == IrType.Kind.BYTE || type.kind() == IrType.Kind.SHORT) out.invoke(184, "java/lang/String", "valueOf", "(I)Ljava/lang/String;");
@@ -1437,36 +1510,7 @@ public final class JvmLirEmitter {
         };
     }
 
-    private static int primitiveArrayKind(String signature) {
-        if (signature == null) return 0;
-        GenericTypes.Reference ref = GenericTypes.parse(signature);
-        if (!"Массив".equals(ref.shortName()) || ref.args().size() != 1) return 0;
-        return switch (ref.args().get(0).canonical()) {
-            case "целое32" -> 1;
-            case "целое64" -> 2;
-            case "дробное64" -> 3;
-            case "логическое" -> 4;
-            case "дробное32" -> 5;
-            case "байт" -> 6;
-            case "целое16" -> 7;
-            case "символ" -> 8;
-            default -> 0;
-        };
-    }
-
-    private static IrType primitiveIrTypeOfKind(int kind) {
-        return switch (kind) {
-            case 1 -> IrType.INT;
-            case 2 -> IrType.LONG;
-            case 3 -> IrType.DOUBLE;
-            case 4 -> IrType.BOOL;
-            case 5 -> IrType.FLOAT;
-            case 6 -> IrType.BYTE;
-            case 7 -> IrType.SHORT;
-            case 8 -> IrType.CHAR;
-            default -> IrType.OBJECT;
-        };
-    }
+    private static int primitiveArrayKind(String signature) { return PrimitiveCollectionTypes.kind(signature, "Массив"); }
 
     private static String primitiveSetterName(int kind) {
         return switch (kind) {

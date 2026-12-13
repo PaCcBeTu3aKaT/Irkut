@@ -1,0 +1,13 @@
+build/
+.gradle/
+.idea/
+*.iml
+*.class
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+*.tmp
+dist/irkut-compiler.jar
+dist/Irkut-*.zip*
+dist/.build-*/

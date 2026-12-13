@@ -6,12 +6,13 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Компактные метаданные компилятора Иркут 2.0, сохраняемые в .class
+ * Компактные метаданные компилятора Иркут, сохраняемые в .class
  * для раздельной компиляции библиотек без запуска инициализаторов.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target({ElementType.TYPE, ElementType.METHOD, ElementType.CONSTRUCTOR, ElementType.FIELD})
 public @interface IrkutMetadata {
+    String CURRENT_COMPILER_VERSION = "2.2.0";
     int schemaVersion() default 1;
     String compilerVersion() default "2.0.0";
     String module() default "";
@@ -20,4 +21,6 @@ public @interface IrkutMetadata {
     String properties() default "";
     String defaultParameters() default "";
     String layout() default "auto";
+    String regions() default "";
+    String regionMasks() default "";
 }

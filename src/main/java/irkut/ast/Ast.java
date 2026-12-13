@@ -41,6 +41,9 @@ public final class Ast {
         public final boolean abstractType;
         public final boolean finalType;
         public boolean enumType;
+        public boolean valueType;
+        public boolean denseType;
+        public String denseLayout;
         public boolean anonymousType;
         public List<EnumEntry> enumEntries = List.of();
         public final java.util.List<Klass> nestedTypes = new java.util.ArrayList<>();
@@ -78,6 +81,8 @@ public final class Ast {
         public boolean protectedAccess;
         public boolean moduleInternal;
         public boolean staticMember;
+        public boolean valueComponent;
+        public boolean denseComponent;
         public boolean computed() { return getter != null || setter != null; }
         public Field(Token token, String name, boolean property, boolean mutable, String declaredType, Expr init) {
             this.token = token; this.name = name; this.property = property; this.mutable = mutable;
@@ -87,13 +92,17 @@ public final class Ast {
     public static final class MemberAssign implements Stmt {
         public final Token token;
         public final Member member;
+        public IndexAssign denseAssignment;
         public final String operator;
         public final Expr value;
         public MemberAssign(Token token, Member member, String operator, Expr value) {
             this.token = token; this.member = member; this.operator = operator; this.value = value;
         }
     }
+    public record NativeSpec(String library, String symbol, boolean critical, boolean borrowed, boolean globalPointer, int pointerSource, boolean criticalSpecified) {}
+
     public static final class Function implements Stmt {
+        public NativeSpec nativeSpec;
         public List<AnnotationUse> annotations=List.of();
         public final Token token;
         public final String name;
@@ -112,11 +121,14 @@ public final class Ast {
         public boolean constructor;
         public boolean abstractMethod;
         public boolean finalMethod;
+        public boolean tailRequired;
+        public boolean inlineRequired;
         public boolean overrideMethod;
         public boolean publicAccess = true;
         public boolean protectedAccess;
         public boolean moduleInternal;
         public boolean staticMember;
+        public boolean valueConstructor;
         public Function(Token token, String name, List<Parameter> parameters, String declaredReturnType, Block body, Expr expressionBody) {
             this.token = token;
             this.name = name;
@@ -332,7 +344,9 @@ public final class Ast {
         public Type type;
         public String className;
         public boolean platformNullable;
+        public boolean implicitPlatformCheck;
         public String genericType;
+        public java.util.Map<String,String> typeBindings = java.util.Map.of();
         protected Expr(Token token) { this.token = token; }
     }
     public static final class WhenExpr extends Expr {
@@ -431,6 +445,7 @@ public final class Ast {
         public irkut.semantic.SemanticAnalyzer.FieldSymbol field;
         public irkut.interop.JavaInterop.ResolvedField javaField;
         public irkut.interop.JavaInterop.BinaryProperty binaryProperty;
+        public MethodCall denseRead;
         public boolean collectionSizeProperty;
         public boolean javaArrayLength;
         public String classLiteralJvm;
@@ -444,6 +459,8 @@ public final class Ast {
         public final Expr object;
         public final boolean safe;
         public boolean indexSyntax;
+        public MethodCall primitiveIndex;
+        public boolean memoryTypeArgument;
         public irkut.interop.JavaInterop.JavaType javaArrayComponent;
         public final String name;
         public final List<Argument> arguments;
@@ -533,6 +550,7 @@ public final class Ast {
         public final Expr left;
         public final String operator;
         public final Expr right;
+        public MethodCall libraryOperator;
         public Binary(Token token, Expr left, String operator, Expr right) {
             super(token); this.left = left; this.operator = operator; this.right = right;
         }

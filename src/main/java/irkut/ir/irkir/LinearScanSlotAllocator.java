@@ -36,8 +36,15 @@ public final class LinearScanSlotAllocator {
         }
     }
 
+    private final boolean coalesceCopies;
+    public LinearScanSlotAllocator() { this(true); }
+    public LinearScanSlotAllocator(boolean coalesceCopies) { this.coalesceCopies=coalesceCopies; }
+
     public AllocationResult allocate(Mir.Function fn) {
         Map<Integer, RawInterval> raw = new HashMap<>();
+        var copySources=new HashMap<Integer,Integer>();
+        boolean coalesce=coalesceCopies && !fn.isConstructor && fn.exceptionEdges.isEmpty() &&
+            fn.blocks.stream().noneMatch(b->!b.exceptionalSuccessors.isEmpty());
         int slotCursor = 0;
         for (Mir.Value param : fn.parameters) {
             int width = Math.max(1, param.type().slots());
@@ -77,6 +84,8 @@ public final class LinearScanSlotAllocator {
             }
             pos++;
             for (Mir.Instr instr : b.instructions) {
+                if(coalesce && instr instanceof Mir.CopyInstr copy && copy.result().type().equals(copy.source().type()))
+                    copySources.put(copy.result().id(),copy.source().id());
                 for (Mir.Value op : IrVerifier.operandsOf(instr)) {
                     if (op == null) continue;
                     values.put(op.id(), op); touch(raw, op, pos);
@@ -163,6 +172,13 @@ public final class LinearScanSlotAllocator {
 
             int width = Math.max(1, current.type.slots());
             int chosen = -1;
+            var sourceId=copySources.get(current.valueId);
+            RawInterval source=sourceId==null?null:raw.get(sourceId);
+            if(source!=null && !source.fixedParameter && source.end==curStart && source.type.equals(current.type) && active.remove(source)) {
+                current.assignedSlot=source.assignedSlot;
+                active.add(current);
+                continue;
+            }
             if (width == 1 && !freeSingleSlots.isEmpty()) {
                 chosen = freeSingleSlots.pollFirst();
             } else if (width == 2) {
@@ -174,6 +190,10 @@ public final class LinearScanSlotAllocator {
                         break;
                     }
                 }
+            }
+            if (chosen < 0 && width==2 && freeSingleSlots.remove(highWaterMark-1)) {
+                chosen=highWaterMark-1;
+                highWaterMark++;
             }
             if (chosen < 0) {
                 chosen = highWaterMark;

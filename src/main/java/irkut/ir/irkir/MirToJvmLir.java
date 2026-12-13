@@ -1,20 +1,18 @@
 package irkut.ir.irkir;
 
-import irkut.semantic.SemanticAnalyzer;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Понижение MIR в JVM-LIR с разрушением phi-узлов (параллельные копирования на рёбрах,
  * включая переходы BranchTerm и SwitchTerm) и линейным распределением слотов JVM.
  */
 public final class MirToJvmLir {
-    private final LinearScanSlotAllocator allocator = new LinearScanSlotAllocator();
+    private final LinearScanSlotAllocator allocator;
+    public MirToJvmLir() { this(true); }
+    public MirToJvmLir(boolean coalesceCopies) { allocator=new LinearScanSlotAllocator(coalesceCopies); }
 
     public JvmLir.Module lower(Mir.Module mir) {
         List<JvmLir.Function> functions = new ArrayList<>();
@@ -49,7 +47,7 @@ public final class MirToJvmLir {
         }
 
         int scratchWidth = edgeMoves.values().stream().flatMap(m -> m.values().stream())
-            .mapToInt(moves -> moves.stream().mapToInt(m -> m.type().slots()).sum()).max().orElse(0);
+            .mapToInt(moves -> scheduleParallelMoves(moves, maxLocals).scratchWidth()).max().orElse(0);
         DebugLocations debug = new DebugLocations(fn, maxLocals + scratchWidth);
         List<JvmLir.LocalVarScope> localScopes = new ArrayList<>();
         List<JvmLir.LirInstr> out = new ArrayList<>();
@@ -217,9 +215,17 @@ public final class MirToJvmLir {
 
     private record PhiMove(int dstSlot, int srcSlot, IrType type) {}
 
+    private record MovePlan(List<PhiMove> moves, int scratchWidth) {}
+
     private void emitParallelMoves(List<PhiMove> moves, int line, List<JvmLir.LirInstr> out, int scratchSlot) {
-        if (moves == null || moves.isEmpty()) return;
+        for (var move : scheduleParallelMoves(moves,scratchSlot).moves())
+            out.add(new JvmLir.MoveSlot(line,move.dstSlot(),move.srcSlot(),move.type()));
+    }
+
+    private static MovePlan scheduleParallelMoves(List<PhiMove> moves, int scratchSlot) {
+        if (moves == null || moves.isEmpty()) return new MovePlan(List.of(),0);
         List<PhiMove> remaining = new ArrayList<>(moves);
+        List<PhiMove> scheduled = new ArrayList<>();
         int nextScratch = scratchSlot;
         while (!remaining.isEmpty()) {
             boolean progress = false;
@@ -234,7 +240,7 @@ public final class MirToJvmLir {
                     }
                 }
                 if (!dstIsSrc) {
-                    out.add(new JvmLir.MoveSlot(line, candidate.dstSlot, candidate.srcSlot, candidate.type));
+                    scheduled.add(candidate);
                     remaining.remove(i);
                     progress = true;
                     break;
@@ -242,11 +248,12 @@ public final class MirToJvmLir {
             }
             if (!progress) {
                 PhiMove cycle = remaining.removeFirst();
-                out.add(new JvmLir.MoveSlot(line, nextScratch, cycle.srcSlot, cycle.type));
+                scheduled.add(new PhiMove(nextScratch,cycle.srcSlot,cycle.type));
                 remaining.add(new PhiMove(cycle.dstSlot, nextScratch, cycle.type));
                 nextScratch += cycle.type.slots();
             }
         }
+        return new MovePlan(List.copyOf(scheduled),nextScratch-scratchSlot);
     }
 
     private static boolean rangesOverlap(int a, int aw, int b, int bw) {
@@ -306,6 +313,8 @@ public final class MirToJvmLir {
             out.add(new JvmLir.ConstructorInitOp(line, slots.get(ci.receiver().id()), ci.owner(),
                 ci.arguments().stream().map(a -> slots.get(a.id())).toList(), ci.arguments().stream().map(Mir.Value::type).toList(),
                 ci.target(), ci.plan(), ci.javaConstructor(), ci.enumPrefix(), ci.enumSuper()));
+        } else if (instr instanceof Mir.NativeCallInstr nc) {
+            out.add(new JvmLir.NativeCallOp(line,nc.result()==null?-1:slots.get(nc.result().id()),nc.result()==null?IrType.VOID:nc.result().type(),nc.spec(),nc.arguments().stream().map(a->slots.get(a.id())).toList(),nc.arguments().stream().map(Mir.Value::type).toList()));
         } else if (instr instanceof Mir.CallInstr ci) {
             int dst = ci.result() != null ? slots.get(ci.result().id()) : -1;
             int recv = ci.receiver() != null ? slots.get(ci.receiver().id()) : -1;

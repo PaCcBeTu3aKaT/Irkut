@@ -1,0 +1,32 @@
+name: Irkut release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: oracle
+          java-version: '27'
+      - name: Build and verify Irkut
+        run: |
+          bash scripts/build.sh
+          test "$(java -jar dist/irkut-compiler.jar --version)" = 2.2.0
+          bash irkut run examples/libraries/combined.irk > "$RUNNER_TEMP/output"
+          printf '25000.0\n#FF8000\n1.0\n512.0\n' | diff -u - "$RUNNER_TEMP/output"
+          python3 scripts/package.py
+          cd dist
+          sha256sum -c Irkut-2.2.0.zip.sha256
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v2.2.0 dist/Irkut-2.2.0.zip dist/Irkut-2.2.0.zip.sha256 --target "$GITHUB_SHA" --title 'Иркут 2.2.0' --notes-file RELEASE.md --latest
